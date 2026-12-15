@@ -1,0 +1,37 @@
+# ---- build output ----
+build/
+Build/
+Debug/
+Release/
+out/
+*.o
+*.d
+*.a
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+*.su
+*.crf
+*.dmp
+
+# ---- IDE / project ----
+.vs/
+.vscode/
+*.uvguix.*
+*.uvoptx
+*.uvprojx.bak
+*.ioc.bak
+*.code-workspace.bak
+JLinkLog.txt
+*.jdebug.*
+RTE/
+
+# ---- misc ----
+*.bak
+*.tmp
+*.swp
+*~
+.DS_Store
+Thumbs.db
