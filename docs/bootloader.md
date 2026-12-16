@@ -5,7 +5,7 @@
 | 阶段 | 蓝灯 (PB0) | 绿灯 (PB1) |
 | --- | --- | --- |
 | bootloader 正常运行（无升级包 / 等待升级） | 常亮 | 灭 |
-| 正在把升级包从 staging 搬到 app 区 | **1 Hz 闪烁** | 灭 |
+| 正在把升级包从 staging 搬到 app 区 | 常亮（全程不闪） | 灭 |
 | 加载完成、即将跳转 | 灭 | 常亮 300 ms |
 | 出错（升级包无效 / 搬运失败 / app 校验失败） | 5 Hz 闪烁（死循环，便于肉眼定位） | 灭 |
 | runtime 运行中 | 灭 | 常亮 2 s 后 2 Hz 闪烁 |
@@ -45,10 +45,12 @@ app 区实际运行地址是 `0x08010080`（`0x08010000` + 128 B 头），因为
 2. 蓝灯常亮，串口打印 banner（boot 版本、staging 区头部信息）。
 3. `fml_image_check(STAGING)` 校验 staging 区升级包：
    - magic / hdr_ver / size 边界 / MSP 落在 `0x20000000..0x20020000` / Reset 的 Thumb 位 / Reset 指向 Flash / CRC32。
-4. 校验通过则 `fml_loader_apply(cb)`：
-   - 逐扇区擦除 app 区（扇区 4-10，每扇区回调一次）；
-   - 按 4 KB 块把 staging 的 payload 写进 app 区（每块回调一次，回调里做蓝灯 1 Hz 翻转）；
+4. 校验通过则 `fml_loader_apply(0)`：
+   - 逐扇区擦除 app 区（扇区 4-10）；
+   - 按 4 KB 块把 staging 的 payload 写进 app 区（进度回调接口保留，但不再用于驱动指示灯，传 0 表示不需要）；
    - 回读 app 区再校验一次，通过则作废 staging（写 0 冲掉 magic，不需要擦除）。
+
+   加载全程蓝灯保持常亮：整个搬运只有数十毫秒，动态灯语肉眼无法分辨，加载结果统一由第 5 步的绿灯体现（见 `docs/requirements/led-indicator.md` v1.1 / R-LED-11）。
 5. `fml_image_check(APP)`：无效 → 出错闪烁死循环；有效 → 蓝灯灭、绿灯亮 300 ms。
 6. `fml_jump_to_image()`：关中断、关 SysTick、清 NVIC 全部使能与挂起位、设 `SCB->VTOR`、`msr msp` + `bx` 跳到 app 的 Reset_Handler。
 

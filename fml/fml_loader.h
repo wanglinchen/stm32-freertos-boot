@@ -7,7 +7,7 @@
 
 #include <stdint.h>
 
-/** 进度回调：每擦一个扇区、每拷一块都会调用，用于刷新指示灯。 */
+/** 可选进度回调：每擦一个扇区、每拷一块都会调用。当前未用于指示灯（见 R-LED-11），可传 0。 */
 typedef void (*fml_loader_progress_t)(uint32_t done, uint32_t total);
 
 /**
