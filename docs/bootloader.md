@@ -4,11 +4,12 @@
 
 | 阶段 | 蓝灯 (PB0) | 绿灯 (PB1) |
 | --- | --- | --- |
-| bootloader 正常运行（无升级包 / 等待升级） | 常亮 | 灭 |
+| bootloader 正常运行（运行态，含无升级包直接跳转） | **1 Hz 闪烁** | 灭 |
+| 检测到升级包、加载前提示（3 s） | 常亮 | 灭 |
 | 正在把升级包从 staging 搬到 app 区 | 常亮（全程不闪） | 灭 |
 | 加载完成、即将跳转 | 灭 | 常亮 300 ms |
 | 出错（升级包无效 / 搬运失败 / app 校验失败） | 5 Hz 闪烁（死循环，便于肉眼定位） | 灭 |
-| runtime 运行中 | 灭 | 常亮 2 s 后 2 Hz 闪烁 |
+| runtime 运行中 | 灭 | 1 Hz 闪烁 |
 
 灯的实际引脚与极性全在 `bsl/bsl_board.h` 四个宏 + `BSL_LED_ACTIVE_HIGH` 里，**当前 PB0/PB1、高电平点亮是占位默认值**，必须按自己板子的原理图核对后修改。
 
@@ -42,15 +43,15 @@ app 区实际运行地址是 `0x08010080`（`0x08010000` + 128 B 头），因为
 ## 4. 启动流程
 
 1. `bsl_board_init()`：HSI 16 MHz、APB1/APB2 不分频、开 GPIO/USART 时钟；SysTick 1 ms；LED、串口 115200。
-2. 蓝灯常亮，串口打印 banner（boot 版本、staging 区头部信息）。
+2. 蓝灯进入 1 Hz 闪烁（运行态）并串口打印 banner，保持 `FML_BOOT_BLINK_MS`（1000 ms，可设 0 关闭）一个最小展示窗口。
 3. `fml_image_check(STAGING)` 校验 staging 区升级包：
    - magic / hdr_ver / size 边界 / MSP 落在 `0x20000000..0x20020000` / Reset 的 Thumb 位 / Reset 指向 Flash / CRC32。
-4. 校验通过则 `fml_loader_apply(0)`：
+4. 校验通过则蓝灯转常亮、保持 `FML_PRELOAD_HOLD_MS`（3 s）作为加载前提示，然后 `fml_loader_apply(0)`：
    - 逐扇区擦除 app 区（扇区 4-10）；
-   - 按 4 KB 块把 staging 的 payload 写进 app 区（进度回调接口保留，但不再用于驱动指示灯，传 0 表示不需要）；
+   - 按 4 KB 块把 staging 的 payload 写进 app 区；
    - 回读 app 区再校验一次，通过则作废 staging（写 0 冲掉 magic，不需要擦除）。
 
-   加载全程蓝灯保持常亮：整个搬运只有数十毫秒，动态灯语肉眼无法分辨，加载结果统一由第 5 步的绿灯体现（见 `docs/requirements/led-indicator.md` v1.1 / R-LED-11）。
+   擦写搬运全程蓝灯保持常亮，不闪烁（见 `docs/requirements/led-indicator.md` v1.2 / R-LED-11、R-LED-12）。
 5. `fml_image_check(APP)`：无效 → 出错闪烁死循环；有效 → 蓝灯灭、绿灯亮 300 ms。
 6. `fml_jump_to_image()`：关中断、关 SysTick、清 NVIC 全部使能与挂起位、设 `SCB->VTOR`、`msr msp` + `bx` 跳到 app 的 Reset_Handler。
 
