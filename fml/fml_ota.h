@@ -11,7 +11,7 @@
  *   块 0 数据 = "<文件名>\0<size> <img_ver> <build_id>\0"
  *   其中 size 必须等于整包字节数；标准 sz 发的 "<name>\0<size> <mtime>" 也能解析。
  *
- * 同一套接收逻辑服务三个目标（app A / app B / boot 暂存区），
+ * 同一套接收逻辑服务三个目标（app A / app B / boot 非活动副本），
  * 差异只在"写哪儿、擦哪几个扇区、Reset 向量允许落在哪段"。
  */
 #ifndef FML_OTA_H
@@ -31,7 +31,7 @@ typedef void (*fml_ota_progress_t)(uint32_t done, uint32_t total);
     uint32_t vec_hi;
     /**
      * 1 = 收包前按 floor 预检版本（app 槽必须为 1）。
-     * boot 暂存区为 0：boot 包和 app 是两套版本号，拿 app 的下限去卡 boot 包会误拒。
+     * boot 副本为 0：boot 包和 app 是两套版本号，拿 app 的下限去卡 boot 包会误拒。
      */
     uint8_t  check_floor;
     const char *name;

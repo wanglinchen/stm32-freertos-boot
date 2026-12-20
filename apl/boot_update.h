@@ -27,7 +27,7 @@ void boot_update_slot_usb(uint8_t slot) __attribute__((noreturn));
 /** 串口接收 app 包，目标槽自动选。 */
 void boot_update_slot_uart_auto(void) __attribute__((noreturn));
 
-/** 串口 / USB 链路接收 boot 包到暂存区；成功后复位交给搬运器，失败则返回。 */
+/** 串口 / USB 链路接收 boot 包到非活动副本；成功后切记录并复位，失败则返回。 */
 void boot_update_boot_uart(void);
 void boot_update_boot_usb(void);
 

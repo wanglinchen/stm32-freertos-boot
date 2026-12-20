@@ -9,17 +9,17 @@
  *   panic     打印 EEPROM 里的 panic 记录
  *   pclear    清除 panic 记录
  *   upgrade   进 YMODEM 接收 app 整包（等价于上电 400 ms 内发 'Y'）
- *   bootup    进 YMODEM 接收 **boot** 整包到暂存区，下次启动自动搬运
- *   bootinfo  打印暂存区包信息与待应用记录
- *   bootclear 丢弃待应用的 boot 升级（清 pending，暂存区内容不管）
+ *   bootup    进 YMODEM 接收 **boot** 整包到非活动副本，校验通过后切记录
+ *   bootinfo  打印 boot 槽记录（active/btry/seq）与两份副本的状态
+ *   bootclear 清 boot 槽记录（两份副本的字节不动，跳板回退到按版本选）
  *   floor     打印当前防降级下限
  *   floor N   把下限提到 N（只允许 <= 当前有效槽的最高版本）
  *   floor 0   清除下限
- *   sig       打印两槽 + 暂存区的验签结论
+ *   sig       打印两槽 + 两个 boot 副本的验签结论
  *   sd        打印 SD 卡状态与卡上包的信息（只读）
- *   sdupdate a|b|boot  从 SD 卡把整包写进 A 槽 / B 槽 / boot 暂存区
+ *   sdupdate a|b|boot  从 SD 卡把整包写进 A 槽 / B 槽 / boot 非活动副本
  *   usb       打印 USB 设备状态（不启动）
- *   usbup a|b|boot  起 USB 虚拟串口，用它收整包写进 A 槽 / B 槽 / boot 暂存区
+ *   usbup a|b|boot  起 USB 虚拟串口，用它收整包写进 A 槽 / B 槽 / boot 非活动副本
  *   reboot    软复位
  *
  * 故意不提供任何"擦某个扇区/写某段 Flash"的裸命令：恢复模式已经是最后一道

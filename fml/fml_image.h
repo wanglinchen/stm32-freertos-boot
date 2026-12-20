@@ -5,20 +5,20 @@
  * 一个镜像 = 128 字节头 + payload。payload 以向量表开头，
  * 所以 payload 起始地址天然 128 字节对齐，可直接写进 SCB->VTOR。
  *
- * A/B 双槽（REQ-OTA-001 R-AB-1，v1.9 扩到 64 KB 运行区）：
- *   Boot 运行区 S0-S3  0x08000000  64 KB
- *   Boot 暂存区 S4     0x08010000  64 KB  （boot 自身 OTA 用）
- *   Slot A      S5-S7  0x08020000 384 KB  payload 0x08020080
- *   Slot B      S8-S11 0x08080000 512 KB  payload 0x08080080
+ * A/B 双槽（REQ-OTA-001 R-AB-1）：
+ *   跳板        S0      0x08000000  16 KB
+ *   Boot A      S1-S3   0x08004000  48 KB  payload 0x08004080
+ *   Boot B      S4      0x08010000  64 KB  payload 0x08010080
+ *   Slot A      S5-S7   0x08020000 384 KB  payload 0x08020080
+ *   Slot B      S8-S11  0x08080000 512 KB  payload 0x08080080
  * 两槽非对称是照搬参考工程——S4 只有 64 KB，S8 起才是 128 KB 扇区，
  * 所以 A 槽天然比 B 槽小。单槽时代的 staging（S11）已被 Slot B 占用，不再存在。
  *
- * boot 区拆成"运行区 + 暂存区"（REQ-BOOT-014）：
- *   暂存区不能和运行区同扇区，否则搬运时"边擦边跑"会把自己擦掉。
- *   v1.9 起运行区从 2 个 16 KB 扇区（S0-S1，32 KB）扩到 4 个（S0-S3，64 KB），
- *   暂存区随之落到 S4（64 KB，F4 上最小的"独立可擦单元"里最大的那一档）。
- *   代价是 A 槽从 448 KB 缩到 384 KB（S4 让给了暂存区）——当前 app 约 24 KB，
- *   384 KB 仍有 15 倍余量；B 槽 512 KB 不变。
+ * boot 区（S0-S4，共 128 KB）从 v1.12 起重切成"跳板 + 双副本"，详见
+ * docs/design/boot-recovery.md：
+ *   擦掉自己脚下的代码这一步，交给不在被擦区间里的跳板去选副本；
+ *   两份副本原地执行、互不搬运，一次升级只擦另一份，掉电也不会变砖。
+ *   128 KB 只能切成 16 / 48 / 64：S0-S3 是四个 16 KB 扇区，S4 是单个 64 KB 扇区。
  */
 #ifndef FML_IMAGE_H
 #define FML_IMAGE_H
@@ -191,9 +191,9 @@ int fml_image_check(uint32_t base, uint32_t region_size, fml_image_info_t *info)
 /**
  * @brief 同上，但显式给出 Reset 向量允许的范围。
  *
- * boot 自身镜像的 Reset 必须指向**运行区**（0x08000000..0x08010000），
- * 而不是它当前被暂存的地址——镜像搬到运行区后才执行，两处地址天生不一致。
- * 用 fml_image_check 校验暂存区里的 boot 包会稳定报 -6。
+ * boot 副本的 Reset 必须落在**该副本自己的** payload 区间（副本原地执行、不搬家），
+ * 所以校验 A 副本的包时区间是 A，校验 B 副本的包时区间是 B。
+ * 用 fml_image_check 的"按区域推断"去校验另一副本的包会稳定报 -6。
  */
 int fml_image_check_vec(uint32_t base, uint32_t region_size, fml_image_info_t *info,
                         uint32_t vec_lo, uint32_t vec_hi);

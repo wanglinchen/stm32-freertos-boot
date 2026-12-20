@@ -19,13 +19,13 @@
 /** feed 的返回值：告诉调用方要不要离开 CLI。 */
 #define BOOT_CLI_ACT_NONE    0
 #define BOOT_CLI_ACT_UPGRADE 1   /* 用户要求进串口升级（app 整包） */
-#define BOOT_CLI_ACT_BOOTUP  2   /* 用户要求收 boot 自身整包到暂存区 */
+#define BOOT_CLI_ACT_BOOTUP  2   /* 用户要求收 boot 自身整包到非活动副本 */
 #define BOOT_CLI_ACT_SD_A    3   /* 用户要求从 SD 卡升级到 A 槽 */
 #define BOOT_CLI_ACT_SD_B    4   /* 用户要求从 SD 卡升级到 B 槽 */
-#define BOOT_CLI_ACT_SD_BOOT 5   /* 用户要求从 SD 卡升级 boot 到暂存区 */
+#define BOOT_CLI_ACT_SD_BOOT 5   /* 用户要求从 SD 卡升级 boot（按包自动选副本） */
 #define BOOT_CLI_ACT_USB_A   6   /* 用户要求从 USB 虚拟串口升级到 A 槽 */
 #define BOOT_CLI_ACT_USB_B   7   /* 用户要求从 USB 虚拟串口升级到 B 槽 */
-#define BOOT_CLI_ACT_USB_BOOT 8  /* 用户要求从 USB 虚拟串口升级 boot 到暂存区 */
+#define BOOT_CLI_ACT_USB_BOOT 8  /* 用户要求从 USB 虚拟串口升级 boot 到非活动副本 */
 #define BOOT_CLI_ACT_FAULT_TEST 9 /* 自检：强制进入 fault 驻留环（验证蜂鸣到 WDT 复位） */
 
 /**

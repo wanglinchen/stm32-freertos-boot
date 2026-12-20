@@ -104,7 +104,7 @@
 
 /* 选项字节控制（只读用：判断 boot 区是否被写保护）。
  * nWRP[n] = bit(16+n) 对应扇区 n，某位为 0 表示该扇区受写保护。
- * v1.9 起 boot 区占 S0-S4：S0-S3 = 运行区 64 KB，S4 = 暂存区 64 KB。
+ * v1.12 起 boot 区占 S0-S4：S0 = 跳板 16 KB，S1-S3 = 副本 A 48 KB，S4 = 副本 B 64 KB。
  * 写选项字节要解锁 OPTKEYR 并置 OPTSTRT，boot 自己不做（会把自己锁死），
  * 由 scripts/protect.ps1 通过调试口执行。 */
 #define FLASH_OPTCR         REG32(FLASH_R_BASE + 0x14U)

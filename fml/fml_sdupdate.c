@@ -30,7 +30,7 @@ static char             s_src_label[20];    /* 日志/CLI 用："RUNTIME.BIN" �
 
 /* 卡上包文件名（FAT32 根目录，8.3 大写）：
  *   RUNTIME.BIN —— app 整包，写 A/B 槽（sdupdate a|b）
- *   BOOT.BIN    —— boot 整包，写 64 KB 暂存区（sdupdate boot）
+ *   BOOT.BIN    —— boot 整包，写非活动副本（sdupdate boot，按包内 Reset 选副本）
  *   UPDATE.BIN  —— v1.7~v1.11 的旧名，只作为 app 的备选继续接受，老卡不必改名。
  * 写成数组而不是字符串字面量：长度必须正好 11，字面量进数组 GCC 会报 stringop-overread。 */
 static const char k_name_runtime[11] = { 'R','U','N','T','I','M','E',' ','B','I','N' };

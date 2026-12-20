@@ -1,6 +1,6 @@
 /**
  * @file    fml_sdupdate.h
- * @brief   从 SD 卡读整包、写进 A/B 槽或 boot 暂存区。
+ * @brief   从 SD 卡读整包、写进 A/B 槽或 boot 非活动副本。
  *
  * 与串口升级的差别只在"字节从哪来"：
  *   串口：YMODEM 逐块收 → 落盘 → 校验
