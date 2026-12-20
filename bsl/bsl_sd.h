@@ -60,50 +60,13 @@ uint32_t bsl_sd_blocks(void);
 int bsl_sd_read_block(uint32_t lba, void *buf);
 
 /**
- * @brief 单块写（CMD24），512 B。
- * @return 0 成功；BSL_SD_ERR_* 负值
- * @note  只服务于"把升级整包预置到卡上固定块号"（scripts/sdput.ps1）；
- *        不是通用文件系统写，会直接覆盖该块的内容。
- */
-int bsl_sd_write_block(uint32_t lba, const void *buf);
-
-/** 连续写 blocks 个块（逐块 CMD24）。 */
-int bsl_sd_write(uint32_t lba, const void *buf, uint32_t blocks);
-
-/**
  * @brief 连续读若干块（逐块 CMD17，不依赖多块模式的 CMD12 收尾）。
  * @param blocks 块数；0 直接返回 0
  * @note  逐块读比 CMD18 慢一点，但省掉 DATAEND/CMD12 的状态机，
  *        boot 里几百 KB 的包用这个速度已经够（12 MHz 下约 0.6 ms/块）。
+ * @note  本层只读不写：SD 通道上没有任何"从外部接口收数据写进卡"的能力，
+ *        升级包必须由 PC 侧预先放到卡上（FAT32 文件或裸块），boot 只做读。
  */
 int bsl_sd_read(uint32_t lba, void *buf, uint32_t blocks);
-
-/**
- * @brief 选择总线宽度（下一次 bsl_sd_init() 生效）。
- * @param width4 0 = 1 位（默认，只用 CLK/CMD/D0）；1 = 4 位
- * @note  4 位会占用 PC9/PC10/PC11（D1/D2/D3），其中 PC10/PC11 是 USART3 的
- *        TX/RX，两者不能同时用：想用 4 位就得放弃 USART3 升级口。
- */
-void bsl_sd_set_width4(int width4);
-
-/**
- * @brief 读卡登记在 CSD 里的写保护位（认卡时顺带取，不用再发命令）。
- * @return bit0 = TMP_WRITE_PROTECT（CMD42 可清），bit1 = PERM_WRITE_PROTECT
- */
-int bsl_sd_write_protect(void);
-
-/**
- * @brief 传输阶段固定在 400 kHz（认卡时钟），用于判断写通路失败是不是
- *        高速下的信号完整性问题。下一次 bsl_sd_init() 生效。
- */
-void bsl_sd_set_slow(int slow);
-
-/**
- * @brief 写一块再读回比对的通路自测（不依赖上位机）。
- * @param lba 测试块号，会覆盖该块内容
- * @param width4 0 = 1 位总线，1 = 4 位总线
- * @return 0 一致；-1 认卡失败，-2 写失败，-3 回读失败，-4 内容不一致
- */
-int bsl_sd_self_test(uint32_t lba, int width4);
 
 #endif /* BSL_SD_H */

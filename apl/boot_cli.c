@@ -31,7 +31,6 @@
 #include "bsl_flash.h"
 #include "bsl_pvd.h"
 #include "bsl_reset.h"
-#include "bsl_sd.h"
 #include "bsl_time.h"
 #include "bsl_uart.h"
 #include "bsl_usb.h"
@@ -378,30 +377,6 @@ static void cmd_clear(void)
 
 /* ------------------------------------------------------------ SD 卡通道 */
 
-/* 写通路自测：不经过上位机，直接写一块再读回比对。
- * 只用于定位"写卡到底通不通、1 位和 4 位差在哪"，不参与正常升级流程。 */
-static void cmd_sdtest(const char *arg, int width4)
-{
-    uint16_t lba = (uint16_t)FML_SD_PKG_LBA;
-    uint16_t v = 0U;
-    int rc;
-
-    if ((arg != 0) && (parse_u16(arg, &v) != 0)) {
-        lba = v;
-    }
-    rc = bsl_sd_self_test((uint32_t)lba, width4);
-    bsl_uart_puts("  sdtest  : lba=");
-    bsl_uart_putu((uint32_t)lba);
-    bsl_uart_puts(" rc=");
-    bsl_uart_puts((rc == 0) ? "ok" : "fail");
-    bsl_uart_puts(" wp=");
-    bsl_uart_putu((uint32_t)bsl_sd_write_protect());
-    bsl_uart_puts("\r\n");
-    if (width4 != 0) {
-        bsl_uart_puts("  note    : 4-bit steals PC10/PC11 from USART3, reboot to restore\r\n");
-    }
-}
-
 static void cmd_sd(void)
 {
     fml_sd_info_t info;
@@ -451,20 +426,6 @@ static void cmd_sd(void)
     bsl_uart_puts("  note    : sdupdate a|b to flash app, sdupdate boot for boot stage\r\n");
 }
 
-/* 把包从串口收下来写到卡上：板子上没有读卡器时，这是唯一的"装卡"路径。
- * 只写 FML_SD_PKG_LBA 起的连续块，不动文件系统。 */
-static void cmd_sdput(void)
-{
-    const int rc = fml_sd_put();
-
-    bsl_uart_puts("  sdput   : ");
-    bsl_uart_puts(fml_sd_strerror(rc));
-    bsl_uart_puts("\r\n");
-    if (rc == FML_SD_OK) {
-        bsl_uart_puts("  note    : now run 'sd' to check, 'sdupdate a|b|boot' to flash\r\n");
-    }
-}
-
 /* USB 状态：只读。不在这里启动设备——启动会改 PLL 源（HSE），
  * 而 SD 卡通道正靠 HSI 推的 PLL48 活着，两个一起开会互相拆台。 */
 static void cmd_usb(void)
@@ -500,8 +461,6 @@ static void cmd_help(void)
     bsl_uart_puts("  bootpend  stage package -> pending -> reboot (apply it)\r\n");
     bsl_uart_puts("  sd        show sd card status and package block\r\n");
     bsl_uart_puts("  sdupdate a|b|boot   flash package from sd card (file or raw block)\r\n");
-    bsl_uart_puts("  sdput     receive package over uart(USART3) and write it to sd raw block\r\n");
-    bsl_uart_puts("  sdtest [lba]        write+readback self test (sdtest4 = 4-bit, sdtestlow = 400 kHz)\r\n");
     bsl_uart_puts("  usb       show usb device state (does not start it)\r\n");
     bsl_uart_puts("  usbup a|b|boot     receive package over usb cdc (COM port)\r\n");
     bsl_uart_puts("  faulttest simulate fault: 1Hz beep until wdt reset\r\n");
@@ -590,17 +549,7 @@ int boot_cli_feed(int c)
                 cmd_sig();
             } else if (str_eq(s_line, "sd")) {
                 cmd_sd();
-            } else if (cmd_split(s_line, "sdtestlow", &carg)) {
-                bsl_sd_set_slow(1);
-                cmd_sdtest(carg, 0);
-            } else if (cmd_split(s_line, "sdtest4", &carg)) {
-                bsl_sd_set_slow(0);
-                cmd_sdtest(carg, 1);
-            } else if (cmd_split(s_line, "sdtest", &carg)) {
-                bsl_sd_set_slow(0);
-                cmd_sdtest(carg, 0);
-            } else if (str_eq(s_line, "sdput")) {
-                cmd_sdput();
+
             } else if (str_eq(s_line, "usb")) {
                 cmd_usb();
             } else if (cmd_split(s_line, "usbup", &carg)) {
