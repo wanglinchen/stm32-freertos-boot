@@ -11,6 +11,7 @@
 | --- | --- | --- |
 | 代码级可自证 | 启动链、选槽、回滚、元数据双副本、PVD、floor、验签、四条升级通道 | 本轮实测通过 |
 | 串口 YMODEM 升级 | 端到端发 24996 B → 校验 → 跳转 | **本轮修复后首次真正通过**（详见 §1） |
+| floor 预检（v1.11） | 降级包在擦除前被拒、`-Force` 绕过预检但启动仍被拦 | 三种情形均上板实测，见 §2 末四行 |
 | 灯语 / 蜂鸣 | 颜色、频率、时长 | 只能人眼人耳判定，见 §3 待人工打勾项 |
 | 断电类 | `por` 复位源、掉电中断写 | 需人工拔电，见 §3 |
 
@@ -67,6 +68,10 @@
 | 双槽健康 | CLI `info` | A `ok v1 crc=0x660A3ADA sig=ok`、B `ok v1 crc=0x74793775 sig=ok`、`meta slot=A btry=0` |
 | 长跑稳定 | 连续监听 30 s | heartbeat 1→26 连续 `ok`，无 fault/panic |
 | 故障蜂鸣到看门狗 | boot `faulttest` / runtime 注入 `s_fault_code` | 两侧均约 6 s 后 `reset cause: pin\|iwdg` 并自动恢复 |
+| 收包前 floor 预检（v1.11） | `floor 9` 后发 v1 包（`update-b.bin`） | `[ota] reject: pkg v1 < floor v9, slot untouched`，槽 B crc 仍 `0x74793775` |
+| 预检的 `-Force` 逃逸 | 同上加 `-Force` | `warning: force=1, floor precheck skipped` → 写入成功 → 重启 `slot B: v1 below floor v9, rejected` → 切回 A |
+| 预检放开后正常升级 | `floor 0` 后发 v1 包 | `[ota] erase done` → `done: v1 ... sig=ok` → `meta: slot=B` → 从 B 起 runtime |
+| 擦除顺序调整回归 | 同上（擦除已移到块 0 之后） | 全流程无 NAK/错位，耗时与调整前一致（擦除落在等 ACK 窗口内） |
 
 ## 3. 只能人工判定的项（请在板前逐条打勾）
 
@@ -84,5 +89,7 @@
 
 - `ota-send.ps1` 结束阶段仍会读到 boot 的 `'C'`（`空块未 ACK（0x43）`告警），
   只是告警不影响结果；如需彻底对齐，可在 EOT 握手后不再补 `'C'`。
+- 等块 0 期间设备每秒重发 `'C'`，上位机可能把它读成"响应"——`ota-send.ps1` 里已按
+  "跳过 `'C'`、只在 ACK/NAK/超时才处理"处理；第三方终端（SecureCRT 等）不受影响（它们自己就是发送方）。
 - 写保护当前未启用（`nWRP` 全 1），boot 每轮都打印 `warn: boot sectors S0-S4 not fully write-protected`，
   量产前用 `scripts/protect.ps1 -Action enable` 收口。

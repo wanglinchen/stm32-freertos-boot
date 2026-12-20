@@ -23,6 +23,7 @@
 #include "bsl_uart.h"
 #include "bsl_usb.h"
 #include "fml_image.h"
+#include "fml_floor.h"
 
 /* 收包缓冲：1 KB 数据 + 头 3 B + CRC 2 B，留点余量 */
 static uint8_t s_pkt[FML_YMD_DATA_MAX + 8U];
@@ -38,13 +39,15 @@ int fml_ota_link(void)
     return fml_ymd_link();
 }
 
-/** 解析块 0：文件名 + "size ver build"；缺字段时给缺省值。 */
+/** 解析块 0：文件名 + "size ver build [force]"；缺字段时给缺省值。 */
 static void parse_header(const uint8_t *buf, uint32_t len,
-                         uint32_t *size, uint16_t *ver, uint32_t *build_id)
+                         uint32_t *size, uint16_t *ver, uint32_t *build_id,
+                         int *force)
 {
     *size     = 0U;
     *ver      = 1U;
     *build_id = 0U;
+    *force    = 0;
 
     /* 第一个 NUL 之前是文件名，之后是参数串 */
     uint32_t i = 0U;
@@ -75,6 +78,8 @@ static void parse_header(const uint8_t *buf, uint32_t len,
                 *ver = (uint16_t)val;
             } else if (field == 2U) {
                 *build_id = val;
+            } else if (field == 3U) {
+                *force = (val != 0U) ? 1 : 0;
             }
             field++;
             val  = 0U;
@@ -110,6 +115,7 @@ int fml_ota_target_from_slot(uint8_t slot, fml_ota_target_t *tgt)
     tgt->last_sector  = s->last_sector;
     tgt->vec_lo       = s->base + FML_IMG_HDR_SIZE;
     tgt->vec_hi       = s->base + s->size;
+    tgt->check_floor  = 1U;                 /* app 槽：收包前按 floor 预检版本 */
     tgt->name         = s->name;
     return 0;
 }
@@ -149,32 +155,31 @@ static int ota_receive_body(const fml_ota_target_t *tgt, fml_ota_progress_t prog
 
     fml_ymd_flush();
 
-    bsl_uart_puts("[ota] erasing ");
-    bsl_uart_puts(tgt->name);
-    bsl_uart_puts(" ...\r\n");
-    const int erc = erase_target(tgt);
-    if (erc != 0) {
-        if (erc == -3) {
-            bsl_uart_puts("[ota] abort: VDD below PVD threshold\r\n");
-        } else {
-            bsl_uart_puts("[ota] erase failed\r\n");
-        }
-        return -2;
-    }
-    bsl_uart_puts("[ota] erase done, send the file now\r\n");
+    /* 擦除不再放在这里：要先从块 0 拿到包大小与版本，判过 floor 才允许动 Flash。
+     * 顺序变成 "收块 0 -> 校验/预检 -> 擦除 -> ACK 块 0 -> 逐块写"，
+     * 擦除落在"上位机等块 0 的 ACK"这个窗口里（约 1~4 s，上位机超时 15 s）。 */
+    bsl_uart_puts("[ota] waiting for package header ...\r\n");
 
     /* ---- 块 0：文件名 + 长度 ---- */
     uint32_t img_size = 0U;
     uint16_t img_ver  = 1U;
     uint32_t build_id = 0U;
+    int      force    = 0;
     int      got_header = 0;
 
     uint32_t deadline = bsl_time_ms();
     while (got_header == 0) {
+        /* 每轮都发一次 'C'：上位机可能在触发后才打开串口（那一次 'C' 已经丢了），
+         * 只有周期性重发，晚到的发送方才能接上。 */
         fml_ymd_send_crc_request();
 
-        const int c = fml_ymd_getc(FML_YMD_START_MS);
+        const int c = fml_ymd_getc(FML_YMD_IDLE_MS);
         if (c < 0) {
+            /* 上位机开关串口时的 DTR/线路抖动会让 getc 立即返回错误，
+             * 这不是"没人来"，按整体窗口判，别一次抖动就直接放弃。 */
+            if ((uint32_t)(bsl_time_ms() - deadline) < FML_YMD_START_MS) {
+                continue;
+            }
             bsl_uart_puts("[ota] timeout waiting for sender\r\n");
             return -3;
         }
@@ -200,7 +205,7 @@ static int ota_receive_body(const fml_ota_target_t *tgt, fml_ota_progress_t prog
             continue;
         }
 
-        parse_header(s_pkt, blen, &img_size, &img_ver, &build_id);
+        parse_header(s_pkt, blen, &img_size, &img_ver, &build_id, &force);
         /* 收的是整包：头 128 B 之外还要有内容，且"头 + payload"不能越过目标区。
          * 上界必须是 size <= 区容量 - 头长：写成 size <= 区容量会让恰好等于容量
          * 的包把尾巴写进下一个槽的头里（槽 A 尾部就是槽 B 的起始扇区）。 */
@@ -218,7 +223,49 @@ static int ota_receive_body(const fml_ota_target_t *tgt, fml_ota_progress_t prog
         bsl_uart_putu(img_ver);
         bsl_uart_puts(" pkg-build=");
         bsl_uart_puthex(build_id);
+        if (force != 0) {
+            bsl_uart_puts(" force=1");
+        }
         bsl_uart_puts("\r\n");
+
+        /* 防降级预检：必须放在擦除之前，否则"拒绝"也把目标槽擦空了。
+         * 比的是块 0 的声明版本（上位机从包头读出来发的），权威版本仍在包头里：
+         * 收完由 fml_image_check_vec 校验，boot 启动时的 floor 判定是最终闸门。 */
+        if (tgt->check_floor != 0U) {
+            uint16_t floor_ver = 0U;
+
+            (void)fml_floor_load(&floor_ver);
+            if ((force == 0) && (img_ver < floor_ver)) {
+                bsl_uart_puts("[ota] reject: pkg v");
+                bsl_uart_putu(img_ver);
+                bsl_uart_puts(" < floor v");
+                bsl_uart_putu(floor_ver);
+                bsl_uart_puts(", slot untouched\r\n");
+                bsl_uart_puts("[ota] hint: resend with -Force, or clear the floor");
+                bsl_uart_puts(" (`floor 0` in the recovery shell)\r\n");
+                fml_ymd_send(FML_YMD_CAN);
+                fml_ymd_send(FML_YMD_CAN);
+                return -6;
+            }
+            if (force != 0) {
+                bsl_uart_puts("[ota] warning: force=1, floor precheck skipped\r\n");
+            }
+        }
+
+        /* 校验都过了才动 Flash：擦除落在"上位机等块 0 ACK"的窗口里 */
+        bsl_uart_puts("[ota] erasing ");
+        bsl_uart_puts(tgt->name);
+        bsl_uart_puts(" ...\r\n");
+        const int erc = erase_target(tgt);
+        if (erc != 0) {
+            if (erc == -3) {
+                bsl_uart_puts("[ota] abort: VDD below PVD threshold\r\n");
+            } else {
+                bsl_uart_puts("[ota] erase failed\r\n");
+            }
+            return -2;
+        }
+        bsl_uart_puts("[ota] erase done\r\n");
 
         fml_ymd_send(FML_YMD_ACK);                    /* 只回 ACK，不再补 'C'：多一个字节会让
                                            * 上位机把 'C' 当成"重发本块"，块号错位 */

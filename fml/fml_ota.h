@@ -29,6 +29,11 @@ typedef void (*fml_ota_progress_t)(uint32_t done, uint32_t total);
     uint8_t  last_sector;
     uint32_t vec_lo;      /* Reset 允许范围 [vec_lo, vec_hi) */
     uint32_t vec_hi;
+    /**
+     * 1 = 收包前按 floor 预检版本（app 槽必须为 1）。
+     * boot 暂存区为 0：boot 包和 app 是两套版本号，拿 app 的下限去卡 boot 包会误拒。
+     */
+    uint8_t  check_floor;
     const char *name;
 } fml_ota_target_t;
 
@@ -57,7 +62,9 @@ int fml_ota_link(void);
  *
  * @return 0 成功（区内已是校验通过的镜像，但元数据尚未切换，由调用方决定）；
  *         -1 参数错；-2 擦除失败；-3 超时/对端取消；-4 写 Flash 失败；
- *         -5 整包校验失败（含未签名/签名不符）
+ *         -5 整包校验失败（含未签名/签名不符）；
+ *         -6 版本低于 floor 下限（**未擦除**，目标区原样保留；上位机加 force 可绕过预检，
+ *            但 boot 启动时的 floor 判定仍是最终闸门）
  */
 int fml_ota_receive(const fml_ota_target_t *tgt, fml_ota_progress_t progress);
 

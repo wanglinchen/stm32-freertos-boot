@@ -208,6 +208,7 @@ int fml_bootota_receive(fml_ota_progress_t progress)
     tgt.last_sector  = FML_BOOT_STAGE_SECTOR_LAST;
     tgt.vec_lo       = FML_BOOT_BASE;
     tgt.vec_hi       = FML_BOOT_BASE + FML_BOOT_RUN_SIZE;
+    tgt.check_floor  = 0U;                  /* boot 包不吃 app 的 floor：两套版本号 */
     tgt.name         = "boot-stage";
 
     if (bsl_flash_wrp_stage_area() != 0) {

@@ -214,10 +214,16 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 - 目标：app 包写**非生效槽**（当前槽能跑）/ 原地重写（当前槽本来就坏）；boot 包固定写暂存区 S4。
 - **协议传的是"整包"（128 B 头 + payload），boot 不再自己造头**——这是 v1.5 的破坏性变更：
   签名必须由打包端算，boot 现场造头等于把签名作废。旧流程发的裸 bin 与 v1 包一律被拒。
-- 流程：擦目标区 → 发 `C` → 收块 0（文件名 + `size ver build`，`size` 是**整包字节数**）→
+- 流程（v1.11 调整了顺序）：发 `C` → 收块 0（文件名 + `size ver build [force]`，`size` 是**整包字节数**）→
+  **先校验再动 Flash**（容量、floor 预检，见 §8.4.1）→ 通过才擦目标区 → ACK 块 0 →
   把收到的字节**从目标区起始地址原样写入**（第 0 块就含 128 B 头）→ EOT 握手 →
   `fml_image_check_vec()` 做 magic/MSP/Reset 范围/CRC32/验签的**整体**校验 → 写元数据 → 软复位。
+  擦除落在"上位机等块 0 的 ACK"窗口里（1~4 s，上位机超时 15 s），比"先擦再握手"多一层保护：
+  版本不合规时**一个扇区都不擦**。
 - 参数：1024 B 包、单字节 3 s 超时、起始等待 60 s、坏块/乱序最多重发 10 次。
+  等块 0 期间**每秒重发一次 `C`**：上位机可能在触发之后才打开串口（那一次 `C` 已丢），
+  周期性重发才能接上；同时把"串口刚打开时的线路抖动"（`getc` 立即返回错误）按整体窗口处理，
+  不因一次抖动就退出升级。
 - 失败处理：原槽镜像仍在就直接跳回去，不让板子留在升级态；两槽都没有才进恢复模式。
 
 上位机脚本 `scripts/ota-send.ps1`（Windows 原生 `System.IO.Ports.SerialPort`，不需要装 pyserial）：
@@ -524,6 +530,40 @@ boot> sd
 - 读不到记录（`-1`）视作下限 0，即未启用；读取失败（`-2`）也按 0 处理但日志会写
   `(eeprom unreadable)`——安全策略上宁可少拦，也不能因为 EEPROM 坏了不启动。
 - 下限**不影响 boot 自己**：boot 包不看 floor，否则一次错误的 floor 会让 boot 也无法升级。
+
+### 8.4.1 收包前预检（v1.11）
+
+v1.10 及以前的 floor 只在**启动选槽**时生效：降级包能一路传完、擦完、写完、验签通过，
+直到下次启动才被判 `below floor`。功能上没漏（旧版本最终没跑起来），但代价是白传 25 KB、
+白擦 3~4 个扇区、白重启一次，日志上还很容易被误读成"升级成功了"。
+
+现在的顺序：
+
+```
+发 'C' → 收块 0（size ver build [force]）
+        → 容量检查 → floor 预检 ← 不合规：回 CAN，一个扇区都不擦
+        → 擦目标区 → ACK 块 0 → 逐块写 → 整体校验 → 写元数据 → 软复位
+```
+
+- 只对 **app 槽**生效（`fml_ota_target_t.check_floor = 1`，由 `fml_ota_target_from_slot()` 置位）。
+  boot 暂存区的目标置 0：boot 包与 app 是两套版本号，拿 app 的下限去卡 boot 包必然误拒。
+- 版本取块 0 的**声明值**。这个值必须与包头一致，所以 `ota-send.ps1` 改成直接从包头的
+  `img_ver@6` / `build_id@20` 读（以前默认写 `ver=1`，实际包可能是 v9——两边不一致时
+  "预检"会按错的值判断）。`-Ver` 仍可强制覆盖，但会打印不一致告警。
+- `-Force`（块 0 第 4 个参数 `force=1`）跳过预检，日志打印 `warning: force=1, floor precheck skipped`。
+  **它只绕过收包预检，不做别的**：boot 启动时的 floor 判定仍是最终闸门——实测时
+  `floor 9` + `-Force` 发 v1 包，写入成功、`meta: slot=B`，重启后仍被判
+  `slot B: v1 below floor v9, rejected` → 切回 A。真要降级只能先在恢复模式 `floor 0`。
+- SD 通道（`fml_sdupdate`）从 v1.6 起就是这个顺序（`FML_SD_ERR_FLOOR` 在擦除之前返回），
+  现在两条通道语义一致。
+
+实测（COM6，`floor 9`）：
+
+| 场景 | 设备日志 | 结果 |
+| --- | --- | --- |
+| 发 v1 包（`update-b.bin`） | `[ota] reject: pkg v1 < floor v9, slot untouched` | 槽 B crc 仍为 `0x74793775`，未被擦写 |
+| 同上加 `-Force` | `force=1` → `floor precheck skipped` → 写入成功 | 重启后 `slot B: v1 below floor v9, rejected`，切回 A |
+| `floor 0` 后再发 | `[ota] erase done` → `done: v1 ... sig=ok` | `meta: slot=B`，从 B 槽起 runtime |
 
 ### 8.5 镜像签名（HMAC-SHA256，v1.5）
 

@@ -23,6 +23,7 @@
 #define FML_YMD_DATA_MAX    1024U   /* 1K 包的数据段长度 */
 #define FML_YMD_BYTE_MS     3000U   /* 块内单字节超时 */
 #define FML_YMD_START_MS    60000U  /* 等上位机发起传输：给人留足时间点脚本 */
+#define FML_YMD_IDLE_MS     1000U   /* 等块 0 期间每隔这么久重发一次 'C'（上位机可能晚到） */
 #define FML_YMD_RETRY_MAX   10U
 
 /* ---- 链路标识（与 fml_ota_link() 的返回值一致） ---- */
