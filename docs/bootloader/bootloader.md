@@ -899,3 +899,53 @@ S0-S3 后如果不跟着改，擦完前 32 KB 就往下写，S2/S3 里的旧内�
 → `upgrade ok, rebooting` → `meta: slot=A` → `boot slot A attempt 1/3` → 起 runtime。
 顺带验到反向保护：把 B 槽镜像误发到 A 槽，`[ota] verify failed after write: reset out of range`
 → `fallback to slot B`，不会把跑不起来的镜像留在主槽。
+
+## 13. v1.11 上板验证轮（2026-12-20）
+
+本轮把功能清单里 42 项"未上板"逐项上板，验掉 23 项；剩下 19 项需要额外硬件或人工介入，
+逐项理由见 `docs/reqs/bootloader-features.xlsx` 的"上板验证"列。
+
+### 13.1 验证中发现的两个真缺陷
+
+1. **板上镜像 ≠ 构建产物**：`help` 里没有 `faulttest`，但 `build\boot.bin` 有该串。
+   OpenOCD `dump_image 0x08000000 0x10000` 回读板上 flash 同样没有——板上跑的是更早的
+   v1.11 构建（版本号对、内容不对）。重跑 `scripts\flash.ps1 -Mode boot` 后正常。
+   教训：版本号相同不代表内容相同，验证前先回读确认。
+2. **`runtime/apl/main/app_fault.c` 的 `s_fault_code` 是死代码**：全 runtime 只有它自己
+   set/clear/get，没有消费者调用 `app_fault_pending()`。原先记为"已验证"的
+   "注入 `s_fault_code` → 蜂鸣到 WDT"在 `app_main.c` 重构后已失效。
+
+### 13.2 新增的调试注入点（runtime，CCM 段）
+
+| 地址 | 语义 |
+| --- | --- |
+| `0x1000FFF0` | panic 计数：写 n → 连续 n 次启动期 panic，每次减 1 |
+| `0x1000FFF4` | LED 故障码：写非 0 → 置故障灯语 + 蜂鸣，随后清零 |
+
+放 CCM 而不是 `.bss`：`.bss` 复位清零，无法"先写、再复位"制造启动期崩溃。写入用
+OpenOCD `mww`（AHB-AP 直写，不需要停机；本板 `halt` 常报 unknown state，但 `mww` 有效）。
+
+踩过的坑：注入字最初放 `0x2001FFF0`（SRAM 顶端），恰在初始 SP-16 处，主函数 prologue
+push 一压就变成栈噪声，板子反复以 `runtime fault: code=0x200080a0` 循环故障。
+
+### 13.3 本轮实测
+
+| 项 | 动作 | 板上证据 |
+| --- | --- | --- |
+| boot 侧故障蜂鸣到 IWDG | CLI `faulttest` | `fault test: beeping until watchdog reset (6 s)` → `reset cause: pin\|iwdg` |
+| runtime 故障灯语 + 蜂鸣 | 写 `0x1000FFF4=0xFA000001` | `runtime fault: code=0xfa000001, red led 1 Hz, beeping until wdt reset` → `pin\|iwdg` |
+| panic 记录落盘 | 写 `0x1000FFF0=1` | `PANIC: fault injection: panic path` → 下次 boot `last panic: count=1 slot=B pc=0x08080539` |
+| 崩溃计入回滚 | 写 `0x1000FFF0=3` | btry 0→1→2→3 → `rollback: slot B tried 3 times without clearing btry` → A 起 runtime → `counter cleared` |
+| CRC 篡改 | `t-crc.bin`（payload 翻字节、头 crc 不动） | `verify failed after write: crc32 mismatch` → `upgrade failed=0xFFFFFFFB` |
+| 签名篡改 | `t-sig.bin`（payload 翻字节 + 头 crc 重算） | `verify failed after write: signature mismatch`；证明 CRC 与 HMAC 是两道独立闸门 |
+| 恢复模式驻留 | 进 `R` 后静置 110 s | 仍在 `boot>`，无自动重启 |
+| shell 内 upgrade | 发 `upgrade` | `upgrade: entering ymodem` → `upgrade mode, target slot A` → `[ota] waiting for package header ...` |
+| 元数据清除 | CLI `clear` | `clear: done` → `meta: none (EEPROM missing or blank), default to slot A`，seq 从 1 重建 |
+| 槽恢复 | `update.bin` 写 `0x08020000` | `mdw` 读到 `544f4f42 00090002 000060e4 e2861b66` → `slot A: v9 ok` |
+
+### 13.4 烧写的两个硬约束（重复确认）
+
+- 直接 `flash write_image` 写裸 `runtime-b.bin` 到 `0x08080000` 会让槽变 `invalid`——槽基址
+  必须先是 128 B 镜像头。要写就写 `build\update-b.bin`（含头）到 `0x08080000`，或
+  `build\update.bin` 到 `0x08020000`。
+- OTA 永远刷"另一个"槽：meta 指向 B 时 `Y` 目标就是 A。要更新 B 只能直接烧 `update-b.bin`。

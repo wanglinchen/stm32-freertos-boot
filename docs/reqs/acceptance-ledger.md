@@ -14,6 +14,7 @@
 | floor 预检（v1.11） | 降级包在擦除前被拒、`-Force` 绕过预检但启动仍被拦 | 三种情形均上板实测，见 §2 末四行 |
 | 灯语 / 蜂鸣 | 颜色、频率、时长 | 只能人眼人耳判定，见 §3 待人工打勾项 |
 | 断电类 | `por` 复位源、掉电中断写 | 需人工拔电，见 §3 |
+| v1.11 上板验证轮 | 功能清单 42 项"未上板"逐项上板 | 验掉 23 项（含 CRC/签名双闸门、3 次崩溃回滚、恢复模式驻留），其余 19 项差硬件或需人工，见功能清单"上板验证"列 |
 
 ## 1. 本轮修掉的 3 个缺陷（都是"静默成功"型）
 
@@ -72,6 +73,17 @@
 | 预检的 `-Force` 逃逸 | 同上加 `-Force` | `warning: force=1, floor precheck skipped` → 写入成功 → 重启 `slot B: v1 below floor v9, rejected` → 切回 A |
 | 预检放开后正常升级 | `floor 0` 后发 v1 包 | `[ota] erase done` → `done: v1 ... sig=ok` → `meta: slot=B` → 从 B 起 runtime |
 | 擦除顺序调整回归 | 同上（擦除已移到块 0 之后） | 全流程无 NAK/错位，耗时与调整前一致（擦除落在等 ACK 窗口内） |
+| 板上镜像自证（v1.11 轮） | `help` 里查 `faulttest` + OpenOCD `dump_image 0x08000000` | 板上未见该串 → 板上是旧产物（版本号对、内容不对），重烧后恢复；同类核查应作为验证前置 |
+| runtime 注入链失效（v1.11 轮） | 写 `0x20000068=0xDEADBEEF` 后静置 24 s | 无任何故障日志 → `app_fault_pending()` 无消费者，原"已验证"结论作废 |
+| runtime 故障灯语 + 蜂鸣到 IWDG | 写 CCM `0x1000FFF4=0xFA000001` | `runtime fault: code=0xfa000001, red led 1 Hz, beeping until wdt reset` → heartbeat `FAULT` → `reset cause: pin\|iwdg` |
+| panic 记录落盘 | 写 CCM `0x1000FFF0=1` 后复位 | `[HAL][panic] PANIC: fault injection: panic path` → 下次 boot `last panic: count=1 slot=B pc=0x08080539` |
+| 崩溃计入回滚（3 次阈值） | 写 CCM `0x1000FFF0=3` | btry 0→1→2→3，每轮 `boot slot B attempt N/3` → `rollback: slot B tried 3 times without clearing btry` → `slot A attempt 1/3` → `boot ok, attempt counter cleared` |
+| CRC 篡改包被拒 | `t-crc.bin`（payload 翻字节、头 crc 不动） | `erasing A` → `verify failed after write: crc32 mismatch` → `upgrade failed=0xFFFFFFFB` |
+| 签名篡改包被拒 | `t-sig.bin`（payload 翻字节 + 头 crc 重算为 `0xbf44973d`） | `verify failed after write: signature mismatch` → `upgrade failed=0xFFFFFFFB`；证明 CRC 与 HMAC 是两道独立闸门 |
+| 恢复模式驻留 | 进 `R` 后静置 110 s | 仍在 `boot>`，无自动重启 |
+| shell 内直接 upgrade | shell 输入 `upgrade` | `upgrade: entering ymodem` → `upgrade mode, target slot A` → `[ota] waiting for package header ...` |
+| 元数据清除退化 | CLI `clear` 后复位 | `clear: done` → `meta: none (EEPROM missing or blank), default to slot A`，`seq` 从 1 重建 |
+| 槽内容恢复 | `update.bin` 写 `0x08020000`（含 128 B 头） | `mdw` 读到 `544f4f42 00090002 000060e4 e2861b66` → `slot A: v9 ok` |
 
 ## 3. 只能人工判定的项（请在板前逐条打勾）
 
