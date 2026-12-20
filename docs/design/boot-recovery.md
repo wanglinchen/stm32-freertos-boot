@@ -1,8 +1,13 @@
 # boot 掉电自恢复设计：跳板 + boot 双副本
 
-> 状态：**设计，未实施**。当前固件（v1.11）仍是"64 KB 运行区 + 64 KB 暂存区"结构，
+> 状态：**设计已定稿，跳板决策逻辑已用原型在真机验证，分区与接线尚未实施**。
+> 当前固件（v1.11）仍是"64 KB 运行区 + 64 KB 暂存区"结构，
 > 升级途中掉电只能 SWD 恢复（见 `bootloader.md` §7 与 `fml_bootota.h` 头注释）。
 > 本文给出把 boot 自身升级也做成"掉电自动恢复"的完整改法，**不增加 Flash 占用**。
+>
+> 原型在 `boot/jumper/`：链在 `0x20000000`，由 OpenOCD 直接灌进 RAM 跑，
+> 全程不写 `0x08000000` 起的运行区。六个决策场景已在板上跑通（见 §4.4），
+> 代码体积也已实测（2743 B / 4 KB 预算）。
 
 ## 1. 为什么现在做不到
 
@@ -39,8 +44,8 @@
 | 扇区 | 地址范围 | 大小 | 用途 | 执行地址 | 约束 |
 | --- | --- | --- | --- | --- | --- |
 | S0 | `0x08000000`–`0x08003FFF` | 16 KB | **跳板**（jumper） | `0x08000000` | 代码 ≤ 4 KB，永久 WRP |
-| S1–S3 | `0x08004000`–`0x0800FFFF` | 48 KB | boot 副本 A | `0x08004000` | boot.bin ≤ 48 KB |
-| S4 | `0x08010000`–`0x0801FFFF` | 64 KB | boot 副本 B | `0x08010000` | boot.bin ≤ 64 KB |
+| S1–S3 | `0x08004000`–`0x0800FFFF` | 48 KB | boot 副本 A（基址） | `0x08004080` | boot.bin ≤ 48 KB − 128 B |
+| S4 | `0x08010000`–`0x0801FFFF` | 64 KB | boot 副本 B（基址） | `0x08010080` | boot.bin ≤ 64 KB − 128 B |
 | S5–S7 | `0x08020000`–`0x0807FFFF` | 384 KB | runtime A | `0x08020080` | 不变 |
 | S8–S11 | `0x08080000`–`0x080FFFFF` | 512 KB | runtime B | `0x08080080` | 不变 |
 
@@ -51,8 +56,10 @@
 - `jumper_base+16K == boot_a_base`、`boot_a_base+48K == boot_b_base`、`boot_b_base+64K == slot_a_base`，首尾相接无空洞。
 - boot A 只有 48 KB，是新的硬上限。当前 boot.bin 28920 B，余 19 KB；构建时断言 `size(boot.bin) ≤ 48 KB`。
 
-boot 副本按地址链两份（和 runtime A/B 同理）：`boot-a.bin` @`0x08004000`、`boot-b.bin` @`0x08010000`。
-向量表、字面池全是绝对地址，两份不能互烧。
+boot 副本和 runtime A/B 一样是**带 128 B 头的包**（`mkupdate.py` 格式不变），
+头部 128 B 存在副本基址，payload 从基址 +0x80 开始，所以镜像的链接地址是
+`0x08004080` / `0x08010080`，不是基址。`boot-a.bin` @`0x08004000`、`boot-b.bin` @`0x08010000` 是"写到哪"，
+`stm32f429_boot.ld` 的 ORIGIN 是"链到哪"，两者差 128 B。向量表、字面池全是绝对地址，两份不能互烧。
 
 ## 4. 跳板
 
@@ -61,14 +68,18 @@ boot 副本按地址链两份（和 runtime A/B 同理）：`boot-a.bin` @`0x080
 跳板只做四件事：读记录、验副本、选副本、跳。**不做**：收包、擦写 Flash、跑协议栈、
 响应用户命令。理由：跳板一旦 WRP 就改不了，任何一行多余代码都是永久风险面。
 
-代码预算（合计 ≈ 1.8 KB，上限 4 KB）：
+代码预算（上限 4 KB）——下表是原型已实测的 `-Os` 结果，不再是估算：
 
-| 模块 | 估算 |
+| 模块 | 实测 |
 | --- | --- |
-| 启动/时钟/最小 UART1 打印 | ~500 B |
-| I2C1 读 AT24C02（PB6/PB7，0x50） | ~500 B |
-| CRC32 查表（1 KB 表）+ CRC16 | ~1.1 KB（表可省，改逐位算 +200 B 代码） |
-| 选副本 + `msr msp` / `bx` | ~150 B |
+| 启动/时钟/最小 UART1 打印/十六进制与十进制打印 | 原型整体 3195 B，正式形态 2743 B |
+| I2C 读 AT24C02（PB6/PB7，0x50，位操作时序） | 含在上一行 |
+| CRC32 逐位（**不用** 1 KB 查表）+ CRC16 | 含在上一行 |
+| 选副本 + `msr msp` / `bx` | 含在上一行 |
+| 原型专用的 4 条串口命令 | 452 B（`JUMPER_PROTO=0` 时被裁掉） |
+
+正式形态 2743 B，4 KB 预算余 1353 B。签名验证（HMAC-SHA256）实测在 boot 侧约 3.5 KB，
+**放不进这 1353 B**——这就是"1 MB 上安全启动解不掉"的定量依据，不是估算。
 
 签名验证（HMAC-SHA256，约 +3.5 KB）默认**不开**，理由：副本是收包链路验签后才写进去的，
 跳板再做一次 CRC32 已能兜住"写坏/掉电半写"。开着会顶到 4 KB 上限。
@@ -110,6 +121,37 @@ S0+S1（32 KB，boot A 降为 32 KB，放不下当前 boot，故不可选）—�
 若 boot 在初始化或跳转前 fault，`btry` 保持 1/2，第三次跳板回退。
 runtime 崩溃与 boot 无关，走 app 侧自己的 `btry`（`fml_meta`），两套计数互不干扰。
 
+### 4.4 原型验证（已做）
+
+`boot/jumper/` 是本文 §4.2 决策逻辑的可运行原型，三个刻意的减法：
+
+| 项 | 正式版 | 原型 |
+| --- | --- | --- |
+| 副本位置 | boot A `0x08004000` / boot B `0x08010000` | S4 `0x08010000` / S11 `0x080E0000`（两个空闲区，不动运行区） |
+| 运行位置 | Flash S0 `0x08000000`，永久 WRP | RAM `0x20000000`，OpenOCD 灌入后 resume |
+| 跳转 | 真跳 | `JUMPER_JUMP=0` 只打印决策，把结论写 `0x2001F000` 供 SWD 读 |
+
+副本探测、记录读写、btry 语义、回退规则**与正式版完全同一份代码**（`JUMPER_PROTO` 只切地址常量和那 4 条测试命令）。
+
+板上实测六种组合（两份副本都用同一份 `boot.bin` 打的两个包，只有版本号不同）：
+
+| # | 输入 | 期望 | 实测 |
+| --- | --- | --- | --- |
+| 1 | 清记录，A=v12、B=v13 | 选版本高的 B | `pick B reason=3 btry->1 seq->1 rec=ok` |
+| 2 | 记录 A/btry=0 | 选 A，btry 加一 | `pick A reason=1 btry->1 seq->3` |
+| 3 | 记录 A/btry=3 | 用尽，回退 B，btry 归 1 | `pick B reason=2 btry->1 seq->5` |
+| 4 | 记录 B/btry=0 | 选 B，btry 加一 | `pick B reason=1 btry->1 seq->7` |
+| 5 | 擦掉 A，记录清空 | 只剩 B，选 B | `pick B reason=5`，A 报 `invalid (magic)` |
+| 6 | A、B 都擦掉 | 停机 | `STOP: both copies invalid, need ROM DFU / SWD` |
+
+顺带验证到的三件事：
+
+- 12 B 记录跨 AT24C02 的 8 B 页边界（`0x10`、`0x90` 都跨页），必须分两次页写 + 每次等 6 ms 写周期，否则第二帧被 NACK。
+- `seq` 在两副本间交替累加、每次 +1，`CRC16` 覆盖前 8 字节，回读校验通过——写法则与 `fml_meta_commit` 一致。
+- 原型跑在 RAM 时，`VTOR` 仍是 boot 的值、`.bss` 由 `reset_handler` 自己清；正式版进 Flash 后这段逻辑不变。
+
+复现：`boot\jumper\build.ps1` → `boot\jumper\proto.ps1 -Action setup` → `-Action demo` → `-Action clean`。
+
 ## 5. EEPROM 记录
 
 AT24C02（256 B）现有占用：`0x00`/`0x80` app 元数据、`0xC0` floor、`0xD0` boot-pending、`0xE0` panic。
@@ -132,7 +174,7 @@ u32 magic = 0x4C535442 ('B''T''S''L')
 u16 seq         递增序号
 u8  slot        活动副本：0 = A，1 = B
 u8  btry        已尝试次数（跳板跳前 +1，boot 起来清 0）
-u16 crc16       覆盖前 6 字节
+u16 crc16       覆盖前 8 字节（magic+seq+slot+btry，与 fml_meta 的 CRC_SPAN 一致）
 u16 rsvd
 ```
 
@@ -201,9 +243,9 @@ S0 的 WRP 在第 6 步之后单独使能（先跑通再锁，避免"锁了才�
 | --- | --- |
 | `boot/fml/fml_image.h` | 新增 `FML_JUMPER_BASE/SIZE`、`FML_BOOT_A_BASE/SIZE/SECTOR_*`、`FML_BOOT_B_*`；删 `FML_BOOT_STAGE_*` 与 `FML_BOOT_RUN_*` |
 | `boot/fml/fml_bootslot.h/.c` | 新增：boot 槽记录双副本，骨架抄 `fml_meta.c` |
-| `boot/jumper/`（新工程） | `main.c` / `startup` / `stm32f429_jumper.ld`（ORIGIN `0x08000000`，LENGTH 16K，`.text` 超 4K 即链接失败） |
+| `boot/jumper/`（新工程） | **已有原型**：`main.c` / `stm32f429_jumper_ram.ld`（RAM 原型）/ `stm32f429_jumper.ld`（ORIGIN `0x08000000`，LENGTH 16K）/ `build.ps1` / `proto.ps1`；接线时只需把 `JUMPER_PROTO` 置 0 |
 | `boot/fml/fml_bootota.c` | `receive` 目标改非活动副本；删 `boot_guard` 与 `copy_ram` |
-| `boot/project/stm32f429_boot.ld` | ORIGIN `0x08004000`，LENGTH 48K |
+| `boot/project/stm32f429_boot.ld` | ORIGIN `0x08004080`（不是 `0x08004000`，前面 128 B 是副本头），LENGTH 48K−128 |
 | `boot/apl/`（CLI） | `bootinfo` 显示两份副本 + 记录；`bootup` 写非活动副本；`bootpend` 删除 |
 | `boot/scripts/pack.ps1` | `-Target boot` 出两份：`boot-a.bin`（卡上 `BOOT.BIN`）、`boot-b.bin`（`BOOT-B.BIN`） |
 | `boot/scripts/flash.ps1` | `-Mode jumper` / `boota` / `bootb`，跳板烧写二次确认 |
