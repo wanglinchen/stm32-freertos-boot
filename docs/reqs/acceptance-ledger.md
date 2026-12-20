@@ -84,6 +84,10 @@
 | shell 内直接 upgrade | shell 输入 `upgrade` | `upgrade: entering ymodem` → `upgrade mode, target slot A` → `[ota] waiting for package header ...` |
 | 元数据清除退化 | CLI `clear` 后复位 | `clear: done` → `meta: none (EEPROM missing or blank), default to slot A`，`seq` 从 1 重建 |
 | 槽内容恢复 | `update.bin` 写 `0x08020000`（含 128 B 头） | `mdw` 读到 `544f4f42 00090002 000060e4 e2861b66` → `slot A: v9 ok` |
+| USART3 升级口（-Uart 3） | `build.ps1 -Uart 3` 后接 COM5（FTDI） | 日志与升级口同在 USART3，行为与 USART1 版一致 |
+| USART3 窗口触发 | 400 ms 内发 `Y` | `upgrade mode, target slot B` |
+| USART3 端到端（A 槽） | `ota-send -Port COM5 -ResetVia openocd` | `[ota] done: v9 payload=24804 crc=0xE2861B66 sig=ok` → `upgrade ok, rebooting` |
+| USART3 端到端（B 槽） | 同上，包换 `update-b.bin` | `[ota] done: v5 payload=24960 crc=0x6E301474 sig=ok` |
 
 ## 3. 只能人工判定的项（请在板前逐条打勾）
 

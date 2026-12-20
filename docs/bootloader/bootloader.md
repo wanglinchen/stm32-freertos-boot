@@ -202,6 +202,9 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 | **USB**（v1.8） | 恢复模式 `usbup a\|b\|boot`（先发 `R` 进命令行） | 板上 J83 micro-USB（OTG_HS + 片内全速 PHY，CDC-ACM） | 手边只有一根 USB 线、没有 USB 转串口 |
 | boot 自身 OTA | 以上两条通道都支持 `boot` 目标 | 暂存区 S4 | 现场升级 bootloader |
 
+> **交付形态只保留 USB + SD 两条**。串口 YMODEM 保留为**工装/开发通道**（治具、台架、
+> 没有 U 盘也没有 USB 线的场景），不作为产品交付需求；日志、CLI、错误现场仍然走同一路串口。
+
 ### 6.1 串口升级（YMODEM-1K）
 
 - 通道：**USART3 可切换**。默认 USART1（PA9/PA10），`build.ps1 -Uart 3` 构建的固件用 USART3（PC10/PC11，
@@ -949,3 +952,34 @@ push 一压就变成栈噪声，板子反复以 `runtime fault: code=0x200080a0`
   必须先是 128 B 镜像头。要写就写 `build\update-b.bin`（含头）到 `0x08080000`，或
   `build\update.bin` 到 `0x08020000`。
 - OTA 永远刷"另一个"槽：meta 指向 B 时 `Y` 目标就是 A。要更新 B 只能直接烧 `update-b.bin`。
+
+### 13.5 USART3 升级通道实测（2026-12-20）
+
+硬件：USART3（PC10/PC11，AF7）经 USB-TTL 接到 PC，占用 **COM5**（FTDI FT232）；USART1 仍是 COM6（CH340）。
+
+| 项 | 结论 |
+| --- | --- |
+| 构建 | `scripts\build.ps1 -Uart 3` → `boot.bin 27916 B`，日志与升级口同在 USART3 |
+| 日志口 | COM5 上直接出 `===== stm32f429 bootloader v1.11 =====`，与 USART1 版本行为一致 |
+| 400 ms 窗口触发 | 窗口内发 `Y` → `upgrade mode, target slot B`（目标槽由当前槽反推） |
+| 恢复模式触发 | `R` → shell → `upgrade` → `upgrade: entering ymodem` → `[ota] waiting for package header ...` |
+| 端到端刷 A 槽 | `[ota] done: v9 payload=24804 crc=0xE2861B66 sig=ok` → `upgrade ok, rebooting` → 从 A 起 runtime |
+| 端到端刷 B 槽 | `[ota] done: v5 payload=24960 crc=0x6E301474 sig=ok` → `upgrade ok, rebooting` |
+
+**上位机脚本的两个修正（`scripts/ota-send.ps1`）**
+
+1. `-ResetVia openocd`：FTDI 的 DTR 只到 FT232 自己的脚，复位不了 MCU（CH340 板子能靠 DTR），
+   原来"先点脚本再按复位"在 USART3 上撞不进 400 ms 窗口。现在可以在**串口已打开**的前提下用
+   OpenOCD 复位，触发字节必然被本进程收到。`$env:OPENOCD_BIN` / `$env:OPENOCD_SCRIPTS` 可覆盖路径，
+   默认取 PATH 里的 `openocd`。
+2. **不再无条件报 `ok`**：原先只看最后 10 s 的尾巴，设备早在 EOT 阶段就打印了 `verify failed`，
+   脚本仍然绿着退出。现在把全程 `[dev]` 行收进 `$script:devlog`，只有出现 `[ota] done:` / `sig=ok`
+   才报成功，出现 `failed|reject|mismatch` 直接 `exit 1`，什么都没有则报"未确认"。
+
+**踩到的两个坑（现象与对策）**
+
+- 串口一关，FTDI 的 DTR 电平跳变会经复位电容打一下 NRST：触发脚本关串口后板子就重启，
+  之后再 `ota-send -NoTrigger` 必然"没等到 C"。要么一次进程做完复位+触发+发码，要么用 `-ResetVia openocd`。
+- 槽写错会连环套：B 链接的包写进 A → `verify failed ... reset out of range` → A 变 invalid →
+  boot 切到 B → 此后"另一个槽"又变成 A，越刷越回不去。恢复靠直接把 `update.bin` 烧到
+  `0x08020000`，再用 `slot a` / `slot b` 把 meta 摆正。

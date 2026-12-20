@@ -27,7 +27,10 @@ param(
     [int]$BuildId = 0,      # 0 = 从包头读
     [int]$TimeoutMs = 15000,
     [switch]$Force,         # 跳过设备的 floor 预检（boot 启动时的 floor 仍是最终闸门）
-    [switch]$NoTrigger
+    [switch]$NoTrigger,
+    # 用 OpenOCD 复位板子（DTR 没接 NRST 的 USB-TTL 必须用这个：本板 USART1 走 CH340 能靠 DTR，
+    # USART3 走 FTDI 时 DTR 只到 FT232 自己的 RTS/DTR 脚，复位不了 MCU）。
+    [ValidateSet('none', 'openocd')][string]$ResetVia = 'none'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -88,9 +91,31 @@ $sp.Open()
 $sp.DiscardInBuffer()
 $sp.DiscardOutBuffer()
 
+# 串口已打开，再用调试器复位：这样 400 ms 窗口里的 'Y'/'B' 一定被本进程收到。
+# 需要 openocd 在 PATH，或用 $env:OPENOCD_BIN / $env:OPENOCD_SCRIPTS 指定。
+if ($ResetVia -eq 'openocd') {
+    $ocd = if ($env:OPENOCD_BIN) { $env:OPENOCD_BIN } else { 'openocd' }
+    $ocdArgs = @()
+    if ($env:OPENOCD_SCRIPTS) { $ocdArgs += @('-s', $env:OPENOCD_SCRIPTS) }
+    $ocdArgs += @('-f', 'interface/cmsis-dap.cfg', '-f', 'target/stm32f4x.cfg',
+                  '-c', 'adapter speed 1000', '-c', 'init', '-c', 'reset run', '-c', 'shutdown')
+    Write-Host '[send] resetting target via OpenOCD ...' -ForegroundColor Cyan
+    # openocd 把横幅写到 stderr，在 $ErrorActionPreference='Stop' 下会被当异常，临时放宽
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $null = & $ocd @ocdArgs 2>&1 } finally { $ErrorActionPreference = $prevEap }
+    Start-Sleep -Milliseconds 150
+}
+
 function Read-Byte([int]$ms) {
     $sp.ReadTimeout = $ms
     try { return $sp.ReadByte() } catch { return -1 }
+}
+
+$script:devlog = New-Object System.Text.StringBuilder
+function Write-Dev([string]$text) {
+    [void]$script:devlog.Append($text).Append([char]10)
+    Write-Host ("[dev] " + $text.TrimEnd()) -ForegroundColor DarkGray
 }
 
 function Send-Bytes([byte[]]$bytes) {
@@ -105,13 +130,13 @@ function Wait-Ctrl([int]$ms) {
         $b = Read-Byte 200
         if ($b -lt 0) { continue }
         if ($b -in @($ACK, $NAK, $CAN, $CRCCH)) {
-            if ($sb.Length -gt 0) { Write-Host ("[dev] " + $sb.ToString().TrimEnd()) -ForegroundColor DarkGray }
+            if ($sb.Length -gt 0) { Write-Dev $sb.ToString() }
             return $b
         }
-        if ($b -eq 10) { if ($sb.Length -gt 0) { Write-Host ("[dev] " + $sb.ToString().TrimEnd()) -ForegroundColor DarkGray; [void]$sb.Clear() } }
+        if ($b -eq 10) { if ($sb.Length -gt 0) { Write-Dev $sb.ToString(); [void]$sb.Clear() } }
         elseif ($b -ge 32 -and $b -lt 127) { [void]$sb.Append([char]$b) }
     }
-    if ($sb.Length -gt 0) { Write-Host ("[dev] " + $sb.ToString().TrimEnd()) -ForegroundColor DarkGray }
+    if ($sb.Length -gt 0) { Write-Dev $sb.ToString() }
     return -1
 }
 
@@ -225,15 +250,27 @@ try {
 
     # 6) 等设备打印校验结果
     Write-Host '[send] transfer done, waiting for device verify ...' -ForegroundColor Cyan
+    $tail = New-Object System.Text.StringBuilder
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     while ([DateTime]::UtcNow -lt $deadline) {
         $b = Read-Byte 500
         if ($b -lt 0) { continue }
         if ($b -eq 10) { continue }
+        [void]$tail.Append([char]$b)
         Write-Host ("[dev] " + [char]$b) -NoNewline -ForegroundColor DarkGray
     }
     Write-Host ''
-    Write-Host '[send] ok' -ForegroundColor Green
+    # 只有设备自己说"校验通过"才算成功；否则是"发完了但没人认"，不能报 ok
+    $t = $script:devlog.ToString()
+    if ($t -match '\[ota\] done:' -or $t -match 'sig=ok') {
+        Write-Host '[send] ok（设备已确认校验通过）' -ForegroundColor Green
+    } elseif ($t -match 'failed|reject|mismatch') {
+        Write-Host '[send] failed: 设备拒绝了包（见上方 [ota] 行）' -ForegroundColor Red
+        exit 1
+    } else {
+        Write-Host '[send] 未确认：设备没有回校验结果（大概率没进升级模式，检查复位/触发口）' -ForegroundColor Red
+        exit 1
+    }
 }
 catch {
     Write-Host ("[send] failed: " + $_.Exception.Message) -ForegroundColor Red
