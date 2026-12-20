@@ -31,7 +31,7 @@ bootloader 是整块板子上**唯一必须永远可用**的那段代码，但�
 | R-SAFE-5 | boot 启动时读 `RCC_CSR` 复位标志，打印成 `por/bor/pin/iwdg/wwdg/sft/lpwr` 短串；看门狗复位额外打印一行提示；打印后写 `RMVF` 清除，使 app 读到干净状态 | 已实现 |
 | R-SAFE-6 | 镜像校验中，Reset 向量必须落在**本镜像 payload 区间** `[payload, payload + size)`，不能只检查“落在 Flash 内” | 已实现 |
 | R-SAFE-7 | 欠压检测（PVD）：擦写 Flash 前开启 PVD，电压跌破阈值时中止擦写并进异常态 | **已实现**：`bsl/bsl_pvd.c` 2.7 V 闸门，`bsl_flash` 擦除前与每 256 B 写入前复查，返回 -3；`fml_ota` 报 `abort: VDD below PVD threshold` |
-| R-SAFE-8 | 异常态驻留**不得长鸣**：无可用镜像时红灯常亮 + 1 Hz 蜂鸣，响到 IWDG 复位（约 6 s）后重来；1.5 s 内有人按串口则静音、不武装看门狗，恢复 shell 留给人用（v1.10 取代 v1.6 的"限时 30 s 静音"） | 已实现（`recovery_hold()`，驻留期间提供串口命令行） |
+| R-SAFE-8 | 异常态驻留**不得长鸣**：无可用镜像时红灯 1 Hz 闪 + 与灯同相的蜂鸣（每周期只在灯亮开头响 100 ms，占空比 10%），响到 IWDG 复位（约 6 s）后重来；1.5 s 内有人按串口则静音、不武装看门狗，恢复 shell 留给人用（v1.10 取代 v1.6 的"限时 30 s 静音"，v1.7 的 `led-indicator.md` 把常亮改为红闪 + 同频蜂鸣） | 已实现（`boot_recovery_enter()` + `boot_ind_fault_poll()`，驻留期间提供串口命令行） |
 | R-SAFE-9 | **防降级**：`img_ver` 低于 EEPROM 中记录的下限（floor）的镜像，即使 CRC 与签名都对，也必须判为不可用、不参与选槽 | **已实现**（v1.2）：`fml/fml_floor.c`，EEPROM 0xC0，CRC16 保护 + 回读比对 |
 | R-SAFE-10 | **下限不得自动提升**：只有人工在恢复模式 `floor <n>` 才能提升，且 `n` 不得大于当前两槽最高有效版本 | **已实现**（v1.2）：`boot_cli.c cmd_floor()` 上界保护，超限打印 `refuse, no slot has vN (best vM)` |
 | R-SAFE-11 | **镜像必须验签**：`FML_SIGN_REQUIRE=1` 时，未签名镜像（`sig_alg=0`）与验签失败镜像一律拒绝；签名必须覆盖头部关键字段（`img_ver`/`crc32`/`build_id`/`size`），不允许“签名只管 payload” | **已实现**（v1.2）：`fml/fml_sign.c` HMAC-SHA256，覆盖 `sig` 清零后的 128 B 头 + payload；错误码 -8 / -9 |

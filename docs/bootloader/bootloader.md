@@ -2,7 +2,7 @@
 
 > 板卡：野火 F429 挑战者 V2（STM32F429IGT6）。灯与蜂鸣的硬件事实取自参考工程设备树
 > `project/dts/fire_board.dtsi`：RGB 三合一（R=PH10 / G=PH11 / B=PH12，共阳低电平点亮）、
-> 有源蜂鸣器（PI11，经 Q2 三极管，高电平响）。灯语需求见 `docs/reqs/led-indicator.md` v1.5。
+> 有源蜂鸣器（PI11，经 Q2 三极管，高电平响）。灯语需求见 `docs/reqs/led-indicator.md` v1.7。
 
 ## 1. 目标与指示灯语义
 
@@ -13,31 +13,35 @@
 | boot 自身升级（收到 `B`，写入非活动副本） | 常亮 | 灭 | 灭 | 静音 |
 | **SD 卡升级（`sdupdate` 或按住 KEY1）** | **常亮** | 灭 | 灭 | 静音 |
 | 校验通过、即将跳转 | 灭 | 常亮 300 ms | 灭 | 静音 |
-| 两槽都无可用镜像（恢复模式驻留） | 灭 | 灭 | **常亮** | **每秒 1 声，响到 IWDG 复位（约 6 s）；期间有人按串口则静音** |
+| 两槽都无可用镜像（恢复模式驻留） | 灭 | 灭 | **1 Hz 闪烁** | **与红闪同频（每周期前 100 ms，占空比 10%），响到 IWDG 复位（约 6 s）；期间有人按串口则静音** |
 | runtime 运行中 | 灭 | 1 Hz 闪烁 | 灭 | 静音 |
-| runtime 出错（fault） | 灭 | 灭 | 1 Hz 闪烁 | **每秒 1 声，响到 IWDG 复位（约 6 s）** |
+| runtime 出错（fault） | 灭 | **与红同亮灭（合成黄）** | **与绿同亮灭（合成黄）** | **与黄闪同频（每周期前 100 ms），响到 IWDG 复位（约 6 s）** |
+
+> v1.7 用**颜色**区分阶段故障：**红闪 = boot 起不来**、**黄闪 = runtime 挂了**。本板只有一颗 RGB 灯，
+> 没有黄灯珠，"黄"由 R+G 同时点亮合成；两个 GPIO 分两次写，肉眼视为一色。
 
 灯与蜂鸣的实际引脚、极性全在 `bsl/bsl_board.h`：`BSL_LED_{RED,GREEN,BLUE}_{GPIO,PIN}` +
 `BSL_LED_ACTIVE_HIGH`（本板为 0，低电平点亮）、`BSL_BUZZER_{GPIO,PIN,ACTIVE_HIGH}` +
 `BSL_BUZZER_PERIOD_MS` / `BSL_BUZZER_ON_MS`。
 
 蜂鸣器是**有源**器件（自带振荡电路），只受 GPIO 开关控制，没有载波、也没有"占空比调音量"；
-`bsl_buzzer_alert_poll()` 只是把 PI11 每 1000 ms 拉高 100 ms，音量由硬件（R25 / 器件本身）决定。
+软件能压的只有"每周期响多长时间"——故障态把它压到 **1 s 里只响开头 100 ms（10%）**，
+且与灯共用同一相位（`boot_ind_fault_poll()` 里由 `ph < BSL_BUZZER_ON_MS` 决定），音量本身由硬件（R25 / 器件）决定。
 
 ### 1.1 蜂鸣器硬约束：不许长鸣，故障态的"终止条件"是看门狗复位
 
 现场反馈过"蜂鸣器一直在响"，根因是恢复 CLI 驻留环里无条件驱动 `bsl_buzzer_alert_poll()`，
 只要板子停在 shell 里就一直叫。v1.10 起 boot 与 runtime 统一成**同一条逻辑**：
 
-> 故障 → 1 Hz「滴滴滴」 → **IWDG 到点复位** → 重新启动再判一遍；
+> 故障 → 1 Hz「滴滴滴」（v1.7 起与灯同相：红/黄闪的同时响）→ **IWDG 到点复位** → 重新启动再判一遍；
 > 只要故障还在就再叫一轮，故障消失自然安静。
 
 | 场景 | 行为 | 实现 |
 | --- | --- | --- |
-| 故障态（无可用镜像 / runtime fault） | 1 Hz「滴滴滴」，**一直响到 IWDG 复位（`BSL_WDT_FAULT_MS` = 6 s）** | `bsl_wdt_start_fault()` + `bsl_buzzer_alert_poll()` / `bsl_beep_alert_poll()` |
-| 故障但现场有人操作 | 宽限 `BSL_WDT_GRACE_MS`（1.5 s）内出现任何串口输入 → 立即静音、**不**武装 IWDG，恢复 shell 留给人用 | `recovery_hold(fault=1)` |
-| 用户主动进恢复 shell（按 `R`） | 只「嘀」一声 100 ms，不武装 IWDG | `recovery_hold(fault=0)` |
-| `faulttest` 自检（fault=2） | 立刻武装 IWDG + 1 Hz 鸣叫，输入也不取消，用于验证"响到复位" | `boot_cli.c` → `boot_recovery_enter(2)` |
+| 故障态（无可用镜像 / runtime fault） | 1 Hz「滴滴滴」+ 灯同相闪，**一直响到 IWDG 复位（`BSL_WDT_FAULT_MS` = 6 s）** | `bsl_wdt_start_fault()` + `boot_ind_fault_poll()` / `app_led_task` 相位驱动 |
+| 故障但现场有人操作 | 宽限 `BSL_WDT_GRACE_MS`（1.5 s）内出现任何串口输入 → 立即静音、**不**武装 IWDG，恢复 shell 留给人用 | `boot_recovery_enter(fault=1)` + `boot_ind_fault_stop()` |
+| 用户主动进恢复 shell（按 `R`） | 只「嘀」一声 100 ms，不武装 IWDG，红灯常亮 | `boot_recovery_enter(fault=0)` |
+| `faulttest` 自检（fault=2） | 立刻武装 IWDG + 红闪同频鸣叫，输入也不取消，用于验证"响到复位" | `boot_cli.c` → `boot_recovery_enter(2)` |
 | 任何串口输入 / 跳转前 | 立即静音 | `recovery_hold()` 内分支、`release_before_jump()` |
 | 正常启动、升级中、正常运行 | 全程静音 | `bsl_buzzer_init()` / `bsl_beep_init()` 先写静音电平再切输出 |
 
@@ -189,7 +193,7 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 8. 两槽逐一 `fml_image_check`，打印各自的 `v / build / size / crc / sig` 或 `invalid`；
    校验通过但 `img_ver < floor` 的槽额外打印 `below floor vM, rejected` 并按无效处理。
 9. 选槽（见下），`btry+1` **先落盘再跳转**，然后蓝灭、绿亮 300 ms、`fml_jump_to_image(槽基址)`。
-10. 两槽都无效 → 恢复模式：红灯常亮 + 蜂鸣每秒 1 声，同时跑串口命令行（见 8.3），随时可 `upgrade` / `bootup`。
+10. 两槽都无效 → 恢复模式：**红灯 1 Hz 闪 + 蜂鸣同频**，同时跑串口命令行（见 8.3），随时可 `upgrade` / `bootup`。
 
 选槽规则（`apl/boot_main.c`）：
 
@@ -487,7 +491,7 @@ runtime 崩溃时把现场写进 EEPROM，boot 下次上电打印出来，解决
 
 - 只提供**只读或低危**命令，不提供"擦某扇区""写裸 Flash"——恢复模式已经是最后一道防线。
   `floor <n>` 与 `bootup` 是仅有的两个会改 Flash/EEPROM 状态的命令，前者有上界保护，后者走完整校验。
-- 设计成状态机而非阻塞读行：恢复循环每 tick 只取一个字符，红灯常亮 + 蜂鸣每秒一声的节奏不受影响。
+- 设计成状态机而非阻塞读行：恢复循环每 tick 只取一个字符，红 1 Hz 闪 + 与灯同频蜂鸣的节奏不受影响（打印 `help` 那 600 B 期间灯会明显卡顿）。
 - 快捷 `Y`/`y` 仍然有效，直接进 app 升级；`B`/`b` 进 boot 升级。
 
 正常上电、A 槽有镜像时的日志：
@@ -955,10 +959,10 @@ python boot\tools\check_parity.py    # 退出码 0=一致；1=差异，会打印
 | 文件 | 职责 | 不该做的事 |
 | --- | --- | --- |
 | `apl/boot_main.c` | 自检 → 触发窗口 → 选槽 → 落 btry → 跳转 | 不写灯语颜色、不收包 |
-| `apl/boot_ind.c` | 灯语：蓝 1 Hz / 蓝常亮 / 绿闪 / 红常亮 | 不判断业务状态 |
+| `apl/boot_ind.c` | 灯语：蓝 1 Hz / 蓝常亮 / 绿常亮 / 红常亮 / **红 1 Hz 闪 + 同频蜂鸣** | 不判断业务状态 |
 | `apl/boot_log.c` | 槽摘要、panic 现场、升级进度格式 | 不决定控制流 |
 | `apl/boot_update.c` | 四条通道的驻留段、失败回退、自动选槽 | 不定义颜色与日志格式 |
-| `apl/boot_recovery.c` | 恢复环、CLI 动作派发、故障蜂鸣与 IWDG | 不实现具体通道 |
+| `apl/boot_recovery.c` | 恢复环、CLI 动作派发、驱动故障灯语与 IWDG | 不实现具体通道、不自算灯相位 |
 | `apl/boot_cli.c` | 逐字符解析，只回报 `BOOT_CLI_ACT_*` | 不直接操作硬件 |
 | `apl/boot_version.h` | 版本号唯一出处 | — |
 
@@ -1027,6 +1031,18 @@ push 一压就变成栈噪声，板子反复以 `runtime fault: code=0x200080a0`
 | boot 侧故障蜂鸣到 IWDG | CLI `faulttest` | `fault test: beeping until watchdog reset (6 s)` → `reset cause: pin\|iwdg` |
 | runtime 故障灯语 + 蜂鸣 | 写 `0x1000FFF4=0xFA000001` | `runtime fault: code=0xfa000001, red led 1 Hz, beeping until wdt reset` → `pin\|iwdg` |
 | panic 记录落盘 | 写 `0x1000FFF0=1` | `PANIC: fault injection: panic path` → 下次 boot `last panic: count=1 slot=B pc=0x08080539` |
+
+### 13.4 v1.7 故障灯语实测（2026-12-20，运行态直读 GPIO）
+
+采样方式：OpenOCD `init` 后**不 halt**，每 100 ms 用 AHB-AP 读 `GPIOH->ODR(0x40021C14)` 与 `GPIOI->ODR(0x40022014)`；
+灯低电平点亮，所以 `bit=0` 是亮；蜂鸣高电平响，`bit11=1` 是响。
+
+| 项 | 动作 | 板上证据 |
+| --- | --- | --- |
+| boot 故障红闪 + 同频蜂鸣 | 恢复 shell 发 `faulttest` | `H=1800`（红亮）/`H=1C00`（全灭）各约 500 ms 交替；`I=0800` **只在红亮段第一个采样点**出现；日志 `[boot] fault test: red 1 Hz + beep, until watchdog reset (6 s)`，约 6 s 后 IWDG 复位 |
+| runtime 故障黄闪 + 同频蜂鸣 | 写 `0x1000FFF4=1` | `H=1000`（bit10/bit11 同时为 0 = R+G = 黄）/`H=1C00` 交替；`I=0800` 与黄亮同相；日志 `runtime fault: code=0x00000001, yellow led 1 Hz + beep, until wdt reset`，3 s 后 IWDG 复位、跳板 `rec slot=A` 重启后心跳 `ok` |
+
+> 13.3 表里 v1.10 的两条日志文案已被 v1.7 取代：`red led 1 Hz` → `yellow led 1 Hz + beep`；`beep 1Hz` → `red 1 Hz + beep`。
 | 崩溃计入回滚 | 写 `0x1000FFF0=3` | btry 0→1→2→3 → `rollback: slot B tried 3 times without clearing btry` → A 起 runtime → `counter cleared` |
 | CRC 篡改 | `t-crc.bin`（payload 翻字节、头 crc 不动） | `verify failed after write: crc32 mismatch` → `upgrade failed=0xFFFFFFFB` |
 | 签名篡改 | `t-sig.bin`（payload 翻字节 + 头 crc 重算） | `verify failed after write: signature mismatch`；证明 CRC 与 HMAC 是两道独立闸门 |

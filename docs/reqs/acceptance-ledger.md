@@ -68,14 +68,16 @@
 | A/B 回滚（B 无效） | 擦空 B 后复位 | `slot B: invalid` → `boot slot A attempt 1/3` → 运行 A → `attempt counter cleared` |
 | 双槽健康 | CLI `info` | A `ok v1 crc=0x660A3ADA sig=ok`、B `ok v1 crc=0x74793775 sig=ok`、`meta slot=A btry=0` |
 | 长跑稳定 | 连续监听 30 s | heartbeat 1→26 连续 `ok`，无 fault/panic |
-| 故障蜂鸣到看门狗 | boot `faulttest` / runtime 注入 `s_fault_code` | 两侧均约 6 s 后 `reset cause: pin\|iwdg` 并自动恢复 |
+| 故障蜂鸣到看门狗 | boot `faulttest` / runtime 注入 `0x1000FFF4` | 两侧均约 6 s（runtime 实际约 3 s 因故障计数已累）后 `reset cause: pin\|iwdg` 并自动恢复 |
 | 收包前 floor 预检（v1.11） | `floor 9` 后发 v1 包（`update-b.bin`） | `[ota] reject: pkg v1 < floor v9, slot untouched`，槽 B crc 仍 `0x74793775` |
 | 预检的 `-Force` 逃逸 | 同上加 `-Force` | `warning: force=1, floor precheck skipped` → 写入成功 → 重启 `slot B: v1 below floor v9, rejected` → 切回 A |
 | 预检放开后正常升级 | `floor 0` 后发 v1 包 | `[ota] erase done` → `done: v1 ... sig=ok` → `meta: slot=B` → 从 B 起 runtime |
 | 擦除顺序调整回归 | 同上（擦除已移到块 0 之后） | 全流程无 NAK/错位，耗时与调整前一致（擦除落在等 ACK 窗口内） |
 | 板上镜像自证（v1.11 轮） | `help` 里查 `faulttest` + OpenOCD `dump_image 0x08000000` | 板上未见该串 → 板上是旧产物（版本号对、内容不对），重烧后恢复；同类核查应作为验证前置 |
 | runtime 注入链失效（v1.11 轮） | 写 `0x20000068=0xDEADBEEF` 后静置 24 s | 无任何故障日志 → `app_fault_pending()` 无消费者，原"已验证"结论作废 |
-| runtime 故障灯语 + 蜂鸣到 IWDG | 写 CCM `0x1000FFF4=0xFA000001` | `runtime fault: code=0xfa000001, red led 1 Hz, beeping until wdt reset` → heartbeat `FAULT` → `reset cause: pin\|iwdg` |
+| runtime 故障灯语 + 蜂鸣到 IWDG | 写 CCM `0x1000FFF4=0xFA000001` | `runtime fault: code=0xfa000001, red led 1 Hz, beeping until wdt reset` → heartbeat `FAULT` → `reset cause: pin\|iwdg`（**v1.7 起文案改为 `yellow led 1 Hz + beep`，见下方两行**） |
+| v1.7 boot 故障灯语（GPIO 采样） | 恢复 shell `faulttest` + 运行态读 `GPIOH/GPIOI->ODR` | `H=1800`(红亮)/`H=1C00`(全灭) 各约 500 ms；`I=0800` 只在红亮段首点；日志 `red 1 Hz + beep, until watchdog reset (6 s)`；6 s 后 IWDG 复位 |
+| v1.7 runtime 故障灯语（GPIO 采样） | 写 CCM `0x1000FFF4=1` + 同上采样 | `H=1000`(R+G=黄)/`H=1C00` 交替；`I=0800` 与黄亮同相；日志 `yellow led 1 Hz + beep`；3 s 后 IWDG 复位、重启后心跳 `ok` |
 | panic 记录落盘 | 写 CCM `0x1000FFF0=1` 后复位 | `[HAL][panic] PANIC: fault injection: panic path` → 下次 boot `last panic: count=1 slot=B pc=0x08080539` |
 | 崩溃计入回滚（3 次阈值） | 写 CCM `0x1000FFF0=3` | btry 0→1→2→3，每轮 `boot slot B attempt N/3` → `rollback: slot B tried 3 times without clearing btry` → `slot A attempt 1/3` → `boot ok, attempt counter cleared` |
 | CRC 篡改包被拒 | `t-crc.bin`（payload 翻字节、头 crc 不动） | `erasing A` → `verify failed after write: crc32 mismatch` → `upgrade failed=0xFFFFFFFB` |
@@ -111,10 +113,11 @@
 | 项 | 怎么测 | 期望 |
 | --- | --- | --- |
 | LED AC-1 | 上电观察 boot 阶段 | 蓝灯 1 Hz 闪 |
-| LED AC-2（视觉部分） | 进升级后看灯 | 蓝灯转常亮约 3 s |
+| LED AC-2（视觉部分） | 进升级后看灯 | 蓝灯转常亮（接收全程不闪） |
 | LED AC-3 | 正常启动后看灯 | 绿灯 1 Hz 闪 |
-| LED AC-7 | 长按/短按触发恢复模式 | 红灯常亮 + 蜂鸣 1 Hz |
-| LED AC-8 | 故障注入后听声音 | 每 1 s 响 1 次、占空比约 20%、音量不刺耳，约 6 s 后看门狗复位 |
+| LED AC-7 | 进恢复模式（按 `R` 或两槽皆无效） | `R` 主动进：红灯常亮 + 只「嘀」一声；两槽皆无效：**红 1 Hz 闪 + 蜂鸣同频** |
+| LED AC-8 | 故障注入后听声音 | **黄灯（R+G）1 Hz 闪**，每 1 s 只在灯亮开头响 1 声（占空比 10%）、音量不刺耳，约 3 s（runtime）/ 6 s（boot）后看门狗复位 |
+| LED AC-12（新增） | `faulttest` 与 `0x1000FFF4=1` 各看一次 | 红闪 = boot 故障、黄闪 = runtime 故障，**颜色能一眼分开** |
 | SAFE AC-2 | 直接拔电再上电 | `reset cause` 出现 `por` |
 | SAFE AC-13 | 升级中途拔电 | 旧槽仍可用，元数据不半写 |
 

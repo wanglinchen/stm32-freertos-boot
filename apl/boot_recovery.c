@@ -1,13 +1,16 @@
 /**
  * @file    boot_recovery.c
- * @brief   恢复模式驻留环：命令行 + 蜂鸣告警 + 看门狗收尾。
+ * @brief   恢复模式驻留环：命令行 + 故障灯语 + 看门狗收尾。
  *
- * 蜂鸣器约定（REQ-SAFE-001 R-SAFE-8，v1.10 定稿）：任何情况下都不得长鸣。
- *   fault=1：每秒 1 声，一直响，由 IWDG 到点（BSL_WDT_FAULT_MS = 6 s）复位收尾；
+ * 故障指示（REQ-LED-001 v1.5，2026-12-20 定稿）：
+ *   fault=1：**红灯 1 Hz 闪**，蜂鸣器与灯同频"滴"（每 1 s 只响前 100 ms，占空比 10%），
+ *            一直响到 IWDG 到点（BSL_WDT_FAULT_MS = 6 s）复位收尾；
  *            宽限 BSL_WDT_GRACE_MS 内若有串口输入，说明现场有人在操作，
- *            立刻静音且**不**启动 IWDG（否则恢复 shell 6 s 后就被打断）；
- *   fault=0：主动按 R 进来自检/操作，只"嘀"一声确认，之后静音；
- *   fault=2：故障路径自测，立刻武装且输入不可取消，用来验证"响到看门狗复位"。
+ *            立刻静音（灯转常亮驻留）且**不**启动 IWDG（否则恢复 shell 6 s 后就被打断）；
+ *   fault=0：主动按 R 进来自检/操作，红灯常亮、只"嘀"一声确认，之后静音；
+ *   fault=2：故障路径自测，立刻武装且输入不可取消，用来验证"红闪+滴滴到看门狗复位"。
+ *
+ * 蜂鸣器约定（REQ-SAFE-001 R-SAFE-8）：任何情况下都不得长鸣。
  */
 #include "boot_recovery.h"
 
@@ -60,7 +63,11 @@ static int dispatch_cli(int act)
 
 void boot_recovery_enter(int fault)
 {
-    boot_ind_red();
+    if (fault != 0) {
+        boot_ind_fault();          /* 红 1 Hz + 同频蜂鸣 */
+    } else {
+        boot_ind_red();            /* 主动进来：红常亮，不告警 */
+    }
     /* 这里不写"两槽都坏"：'R' 主动进来时两槽可能是好的，逐槽结论前面已经打过 */
     bsl_uart_puts("[boot] recovery mode\r\n");
     boot_cli_begin(BOOT_VERSION_STR);
@@ -72,19 +79,19 @@ void boot_recovery_enter(int fault)
     }
 
     const uint32_t alarm_start = bsl_time_ms();
-    int beeping  = (fault != 0);
+    int alarming = (fault != 0);
     int wdt_armed = 0;
     const int hard = (fault >= 2);         /* faulttest：不等宽限，立刻武装 */
 
     if (hard != 0) {
-        bsl_uart_puts("[boot] fault test: beeping until watchdog reset (6 s)\r\n");
+        bsl_uart_puts("[boot] fault test: red 1 Hz + beep, until watchdog reset (6 s)\r\n");
         bsl_wdt_start_fault();
         wdt_armed = 1;
     }
 
     for (;;) {
-        if (beeping != 0) {
-            bsl_buzzer_alert_poll();       /* 每秒 1 声，100 ms */
+        if (alarming != 0) {
+            boot_ind_fault_poll();         /* 红灯 1 Hz、蜂鸣同频同相（每周期 100 ms） */
             if ((wdt_armed == 0) &&
                 ((uint32_t)(bsl_time_ms() - alarm_start) >= BSL_WDT_GRACE_MS)) {
                 bsl_uart_puts("[boot] fault: beeping until watchdog reset\r\n");
@@ -97,9 +104,9 @@ void boot_recovery_enter(int fault)
         if (c < 0) {
             continue;
         }
-        if ((beeping != 0) && (hard == 0)) {   /* 有输入就闭嘴；硬故障测试不可取消 */
-            bsl_buzzer_set(0);
-            beeping = 0;
+        if ((alarming != 0) && (hard == 0)) {   /* 有输入就闭嘴；硬故障测试不可取消 */
+            boot_ind_fault_stop();
+            alarming = 0;
         }
         /* 'Y' 是给 scripts/ota-send.ps1 用的快捷触发，不进命令行缓冲 */
         if ((c == (int)'Y') || (c == (int)'y')) {
