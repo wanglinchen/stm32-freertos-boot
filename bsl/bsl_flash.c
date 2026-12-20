@@ -112,24 +112,11 @@ void bsl_flash_read(uint32_t addr, uint8_t *dst, uint32_t len)
     }
 }
 
-int bsl_flash_wrp_run_area(void)
+int bsl_flash_wrp_boot_region(void)
 {
-    /* v1.9：运行区 = S0-S3（64 KB）。把 nWRP 字段右移到 bit0 再判，
-     * 不能先 &= 掩码再和 0xF 比——那样比的是 OPTCR 的 bit4..7，恒为 0。 */
-    const uint32_t nwrp = (FLASH_OPTCR >> FLASH_OPTCR_NWRP_S0_S3_POS) & 0xFUL;
-    return (nwrp == 0U) ? 1 : 0;
-}
-
-int bsl_flash_wrp_stage_area(void)
-{
-    /* v1.9：暂存区 = S4，即 nWRP[4] */
-    const uint32_t nwrp = (FLASH_OPTCR >> FLASH_OPTCR_NWRP_S0_S3_POS) & 0x1FUL;
-    return ((nwrp & 0x10UL) == 0U) ? 1 : 0;
-}
-
-int bsl_flash_wrp_s0_s3(void)
-{
-    /* boot 区（S0-S4）全保护：nWRP[4:0] 全 0。位为 0 = 该扇区写保护。 */
+    /* v1.12：boot 区 = S0（跳板）+ S1-S3（副本 A）+ S4（副本 B），即 nWRP[4:0]。
+     * 位为 0 = 该扇区写保护，所以"五扇区全保护"就是这五个位全 0。
+     * 右移必须先做再掩码：直接 &= 会去比 OPTCR 的 bit4..7，恒为 0。 */
     const uint32_t nwrp = (FLASH_OPTCR >> FLASH_OPTCR_NWRP_S0_S3_POS) & 0x1FUL;
     return (nwrp == 0U) ? 1 : 0;
 }

@@ -104,12 +104,14 @@ def main(argv):
     faddr = int(norm(fd.get("FML_FLOOR_ADDR", "0")), 0)
     fsz = int(norm(fd.get("FML_FLOOR_REC_SIZE", "0")), 0)
 
-    botd = defines("boot/fml/fml_bootota.h")
-    baddr = int(norm(botd.get("FML_BOOTOTA_PEND_ADDR", "0")), 0)
-    bsz = int(norm(botd.get("FML_BOOTOTA_PEND_SIZE", "0")), 0)
+    botd = defines("boot/fml/fml_bootslot.h")
+    bs0 = int(norm(botd.get("FML_BOOTSLOT_COPY0", "0")), 0)
+    bs1 = int(norm(botd.get("FML_BOOTSLOT_COPY1", "0")), 0)
+    bsz = int(norm(botd.get("FML_BOOTSLOT_SIZE", "0")), 0)
 
     spans = [(c0, c0 + msz, "meta#0"), (c1, c1 + msz, "meta#1"), (pm, pm + psz, "panic"),
-             (faddr, faddr + fsz, "floor"), (baddr, baddr + bsz, "boot-pending")]
+             (faddr, faddr + fsz, "floor"), (bs0, bs0 + bsz, "boot-slot#0"),
+             (bs1, bs1 + bsz, "boot-slot#1")]
     for i in range(len(spans)):
         for j in range(i + 1, len(spans)):
             a0, a1, an = spans[i]
@@ -126,32 +128,59 @@ def main(argv):
     if fsz and int(norm(fd.get("FML_FLOOR_CRC_SPAN", "0")), 0) > fsz:
         print("[FAIL] floor: CRC 覆盖范围大于记录长度")
         bad += 1
-    if bsz and int(norm(botd.get("FML_BOOTOTA_PEND_CRC_SPAN", "0")), 0) > bsz:
-        print("[FAIL] boot-pending: CRC 覆盖范围大于记录长度")
+    if bsz and int(norm(botd.get("FML_BOOTSLOT_CRC_SPAN", "0")), 0) > bsz:
+        print("[FAIL] boot-slot: CRC 覆盖范围大于记录长度")
+        bad += 1
+    if bsz and bsz != 12:
+        print(f"[FAIL] boot-slot: 记录长度 {bsz} != 12（结构体与 EEPROM 布局会错位）")
+        bad += 1
+    # 0x10 / 0x90 两个副本必须落在不同 EEPROM 页（8 B 页）：12 B 记录必然跨页，
+    # 地址差必须是 8 的整数倍，否则两次跨页写入会踩到同一页。
+    if bsz and (bs0 % 8) != 0:
+        print(f"[FAIL] boot-slot#0 地址 0x{bs0:X} 未按 8 B 页对齐")
+        bad += 1
+    if bsz and (bs1 % 8) != 0:
+        print(f"[FAIL] boot-slot#1 地址 0x{bs1:X} 未按 8 B 页对齐")
         bad += 1
 
-    # boot 运行区 / 暂存区 / app 槽的地址与扇区必须自洽且不重叠
+    # 五段 Flash 分区必须首尾相接、顺序固定、不越界（v1.12 布局）
     im = defines("boot/fml/fml_image.h")
-    run = int(norm(im.get("FML_BOOT_BASE", "0")), 0)
-    run_sz = int(norm(im.get("FML_BOOT_RUN_SIZE", "0")), 0)
-    stg = int(norm(im.get("FML_BOOT_STAGE_BASE", "0")), 0)
-    stg_sz = int(norm(im.get("FML_BOOT_STAGE_SIZE", "0")), 0)
+    jmp = int(norm(im.get("FML_JUMPER_BASE", "0")), 0)
+    jmp_sz = int(norm(im.get("FML_JUMPER_SIZE", "0")), 0)
+    ba = int(norm(im.get("FML_BOOT_A_BASE", "0")), 0)
+    ba_sz = int(norm(im.get("FML_BOOT_A_SIZE", "0")), 0)
+    bb = int(norm(im.get("FML_BOOT_B_BASE", "0")), 0)
+    bb_sz = int(norm(im.get("FML_BOOT_B_SIZE", "0")), 0)
     a = int(norm(im.get("FML_SLOT_A_BASE", "0")), 0)
     a_sz = int(norm(im.get("FML_SLOT_A_SIZE", "0")), 0)
     b = int(norm(im.get("FML_SLOT_B_BASE", "0")), 0)
     b_sz = int(norm(im.get("FML_SLOT_B_SIZE", "0")), 0)
-    if run + run_sz != stg:
-        print(f"[FAIL] 分区：boot 运行区 0x{run:X}+0x{run_sz:X} 未紧邻暂存区 0x{stg:X}")
+    hdr_size = int(norm(im.get("FML_IMG_HDR_SIZE", "0")), 0)
+
+    if jmp != 0x08000000:
+        print(f"[FAIL] 分区：跳板必须从 0x08000000 起（复位向量所在），实际 0x{jmp:X}")
         bad += 1
-    if stg + stg_sz != a:
-        print(f"[FAIL] 分区：boot 暂存区 0x{stg:X}+0x{stg_sz:X} 与 A 槽 0x{a:X} 之间有空隙或重叠")
-        bad += 1
-    if a + a_sz != b:
-        print(f"[FAIL] 分区：A 槽 0x{a:X}+0x{a_sz:X} 未紧邻 B 槽 0x{b:X}")
-        bad += 1
+    chain = [("跳板", jmp, jmp_sz), ("boot A", ba, ba_sz), ("boot B", bb, bb_sz),
+             ("A 槽", a, a_sz), ("B 槽", b, b_sz)]
+    for (n0, a0, s0), (n1, a1, _s1) in zip(chain, chain[1:]):
+        if a0 + s0 != a1:
+            print(f"[FAIL] 分区：{n0} 0x{a0:X}+0x{s0:X} 与 {n1} 0x{a1:X} 之间有空隙或重叠")
+            bad += 1
     if b + b_sz > 0x08100000:
         print("[FAIL] 分区：B 槽越过 1 MB Flash 末尾")
         bad += 1
+    # boot A 是 48 KB 硬上限（S1-S3 只有三段 16 KB，S0 被跳板独占）。
+    # 这里断言的是"声明的大小"本身，payload 还要再减 128 B 头。
+    if ba_sz != 0x0000C000:
+        print(f"[FAIL] 分区：boot A 必须正好 48 KB（S1-S3 独占），实际 0x{ba_sz:X}")
+        bad += 1
+    if bb_sz != 0x00010000:
+        print(f"[FAIL] 分区：boot B 必须正好 64 KB（S4 独占），实际 0x{bb_sz:X}")
+        bad += 1
+    for label, base, size in chain[1:]:
+        if size <= hdr_size:
+            print(f"[FAIL] 分区：{label} 大小 0x{size:X} 装不下 {hdr_size} B 镜像头")
+            bad += 1
 
     # 扇区编号与尺寸必须对得上 F429 的物理扇区表（S0-S3=16K，S4=64K，S5-S11=128K），
     # 否则擦除会跨到隔壁分区（例如把暂存区 S4 当 16 KB 擦，只擦了 1/4）。
@@ -168,8 +197,9 @@ def main(argv):
         return f, l, sum(_f4_sec_size(i) for i in range(f, l + 1))
 
     for (label, first_key, last_key, base, size) in (
-        ("boot 运行区", "FML_BOOT_RUN_SECTOR_FIRST", "FML_BOOT_RUN_SECTOR_LAST", run, run_sz),
-        ("boot 暂存区", "FML_BOOT_STAGE_SECTOR_FIRST", "FML_BOOT_STAGE_SECTOR_LAST", stg, stg_sz),
+        ("跳板", "FML_JUMPER_SECTOR_FIRST", "FML_JUMPER_SECTOR_LAST", jmp, jmp_sz),
+        ("boot A", "FML_BOOT_A_SECTOR_FIRST", "FML_BOOT_A_SECTOR_LAST", ba, ba_sz),
+        ("boot B", "FML_BOOT_B_SECTOR_FIRST", "FML_BOOT_B_SECTOR_LAST", bb, bb_sz),
         ("A 槽", "FML_SLOT_A_SECTOR_FIRST", "FML_SLOT_A_SECTOR_LAST", a, a_sz),
         ("B 槽", "FML_SLOT_B_SECTOR_FIRST", "FML_SLOT_B_SECTOR_LAST", b, b_sz),
     ):
@@ -184,8 +214,45 @@ def main(argv):
             print(f"[FAIL] 分区：{label} 起始扇区 S{f} 的地址 0x{start:X} 与声明基址 0x{base:X} 不一致")
             bad += 1
 
+    # 链接脚本的 ORIGIN/LENGTH 必须和头文件的分区一致。
+    # 这一条最容易漏：改了 fml_image.h 忘了改 .ld，产物会链接到上一版的地址，
+    # 编译照样成功、烧进去才发现向量跑到别的副本里。
+    def _ld_mem(path):
+        if not path.is_file():
+            return None
+        txt = path.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"FLASH\s*\(rx\)\s*:\s*ORIGIN\s*=\s*(\S+?)\s*,\s*LENGTH\s*=\s*(.+)$",
+                      txt, re.M)
+        if not m:
+            return None
+        origin = int(m.group(1).rstrip(','), 0)
+        expr = m.group(2).strip()
+        expr = re.sub(r"(\d+)\s*[Kk]", lambda x: str(int(x.group(1)) * 1024), expr)
+        try:
+            length = int(eval(expr, {"__builtins__": {}}, {}))
+        except Exception:
+            return None
+        return origin, length
+
+    for (label, ldname, base, size) in (
+        ("副本 A", "stm32f429_boot.ld", ba, ba_sz),
+        ("副本 B", "stm32f429_boot_b.ld", bb, bb_sz),
+    ):
+        got = _ld_mem(boot / "boot" / "project" / ldname)
+        if got is None:
+            print(f"[FAIL] 链接脚本 {ldname} 读不出 FLASH ORIGIN/LENGTH")
+            bad += 1
+            continue
+        want_origin = base + hdr_size
+        want_len = size - hdr_size
+        if got[0] != want_origin:
+            print(f"[FAIL] {label}：{ldname} ORIGIN 0x{got[0]:X} 应为 0x{want_origin:X}（基址+128 B 头）")
+            bad += 1
+        if got[1] != want_len:
+            print(f"[FAIL] {label}：{ldname} LENGTH 0x{got[1]:X} 应为 0x{want_len:X}（副本大小-128 B 头）")
+            bad += 1
+
     # 镜像头结构：magic 头长 128、签名字段偏移与 mkupdate.py 必须一致
-    hdr_size = int(norm(im.get("FML_IMG_HDR_SIZE", "0")), 0)
     if hdr_size != 128:
         print(f"[FAIL] 镜像头长度 {hdr_size} != 128（mkupdate.py / fml_image_hdr_t 会错位）")
         bad += 1
@@ -204,8 +271,8 @@ def main(argv):
     if bad:
         print(f"parity: {bad} 项不一致")
         return 1
-    print("parity: ok（panic / OTA 元数据 / floor / boot-pending 布局一致，区域不重叠，"
-          "分区首尾相接，镜像头与打包脚本对齐）")
+    print("parity: ok（panic / OTA 元数据 / floor / boot 槽记录布局一致，区域不重叠，"
+          "跳板-bootA-bootB-A槽-B槽 首尾相接，镜像头与打包脚本对齐）")
     return 0
 
 

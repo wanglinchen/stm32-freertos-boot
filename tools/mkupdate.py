@@ -44,9 +44,16 @@ SIG_LEN = 32
 SIG_OFF = 32           # sig 在头里的偏移
 SIG_END = SIG_OFF + SIG_LEN
 
-# boot 运行区（S0-S3，64 KB）与 app 槽的地址，用来做"这个包该刷到哪"的粗检
-BOOT_RUN_BASE = 0x08000000
-BOOT_RUN_END = BOOT_RUN_BASE + 0x10000
+# v1.12 分区（与 boot/fml/fml_image.h 一致），用来做"这个包该刷到哪"的粗检：
+#   S0      0x08000000  16 KB  跳板（不打成包，由 SWD 直烧）
+#   S1-S3   0x08004000  48 KB  boot 副本 A（payload 从 +0x80 起）
+#   S4      0x08010000  64 KB  boot 副本 B
+#   S5-S7   0x08020000 384 KB  app 槽 A
+#   S8-S11  0x08080000 512 KB  app 槽 B
+BOOT_A_BASE = 0x08004000
+BOOT_A_END = 0x08010000
+BOOT_B_BASE = 0x08010000
+BOOT_B_END = 0x08020000
 SLOT_A_BASE = 0x08020000
 SLOT_A_END = 0x08080000
 SLOT_B_BASE = 0x08080000
@@ -111,8 +118,13 @@ def check_target(kind: str, payload: bytes) -> list[str]:
     if not (0x20000000 <= msp <= 0x20020000):
         notes.append(f'MSP 0x{msp:08X} 不在 SRAM 范围')
     if kind == 'boot':
-        if not (BOOT_RUN_BASE <= vec < BOOT_RUN_END):
-            notes.append(f'Reset 0x{vec:08X} 不在 boot 运行区 0x{BOOT_RUN_BASE:08X}-0x{BOOT_RUN_END:08X}')
+        # boot 包分两份镜像（同一源码按两个基址各链一遍），Reset 必须落在副本的 payload 段：
+        # A 0x08004080-0x0800FFFF、B 0x08010080-0x0801FFFF，不能越到对方的副本里。
+        if not ((BOOT_A_BASE + HDR_SIZE <= vec < BOOT_A_END) or
+                (BOOT_B_BASE + HDR_SIZE <= vec < BOOT_B_END)):
+            notes.append(f'Reset 0x{vec:08X} 不在任何 boot 副本内 '
+                         f'(A 0x{BOOT_A_BASE + HDR_SIZE:08X}-0x{BOOT_A_END:08X}, '
+                         f'B 0x{BOOT_B_BASE + HDR_SIZE:08X}-0x{BOOT_B_END:08X})')
     else:
         if not (SLOT_A_BASE <= vec < SLOT_B_END):
             notes.append(f'Reset 0x{vec:08X} 不在 A/B 槽范围')

@@ -7,6 +7,8 @@
 #include "bsl_pvd.h"
 #include "bsl_sd.h"
 #include "bsl_uart.h"
+#include "fml_bootota.h"
+#include "fml_bootslot.h"
 #include "fml_fat32.h"
 #include "fml_floor.h"
 #include "fml_image.h"
@@ -436,15 +438,73 @@ int fml_sd_update_slot(uint8_t slot, fml_sd_progress_t progress)
 
 int fml_sd_update_boot(fml_sd_progress_t progress)
 {
-    bsl_uart_puts("[sd] target boot stage @");
-    bsl_uart_puthex(FML_BOOT_STAGE_BASE);
-    bsl_uart_puts("\r\n");
+    /* v1.12：卡上只放一个 BOOT.BIN，写哪个副本由**包本身**决定——
+     * 包里 Reset 落在哪个副本区间，就写哪个。用户不需要记"我现在跑的是 A 还是 B"。
+     * 落点正好是当前正在执行的那份副本时必须拒绝：原地擦自己就是砖。 */
+    int rc = src_begin(k_name_boot, 0);
+    if (rc != FML_SD_OK) {
+        bsl_uart_puts("[sd] error: ");
+        bsl_uart_puts(fml_sd_strerror(rc));
+        bsl_uart_puts("\r\n");
+        return rc;
+    }
 
-    /* 暂存区被写保护时必须提前说清楚：擦除会失败，白白浪费一次 32 KB 擦写 */
-    return stream_package(FML_BOOT_STAGE_BASE, FML_BOOT_STAGE_SIZE,
-                          FML_BOOT_STAGE_SECTOR_FIRST, FML_BOOT_STAGE_SECTOR_LAST,
-                          FML_BOOT_BASE, FML_BOOT_BASE + FML_BOOT_RUN_SIZE,
-                          bsl_flash_wrp_stage_area(), k_name_boot, 0, progress, 0);
+    fml_image_hdr_t hdr;
+    rc = load_header(&hdr);
+    if (rc != FML_SD_OK) {
+        bsl_uart_puts("[sd] error: ");
+        bsl_uart_puts(fml_sd_strerror(rc));
+        bsl_uart_puts(" (");
+        bsl_uart_puts(s_src_label);
+        bsl_uart_puts(")\r\n");
+        return rc;
+    }
+
+    const uint32_t reset = reset_from_block0();
+    int slot = -1;
+    for (uint8_t c = 0U; c < FML_BOOT_COUNT; c++) {
+        const fml_boot_copy_t *cp = fml_boot_copy_get(c);
+        if ((reset >= (cp->base + FML_IMG_HDR_SIZE)) && (reset < (cp->base + cp->size))) {
+            slot = (int)c;
+            break;
+        }
+    }
+    if (slot < 0) {
+        bsl_uart_puts("[sd] error: boot package reset 0x");
+        bsl_uart_puthex(reset);
+        bsl_uart_puts(" fits neither boot copy\r\n");
+        return FML_SD_ERR_HDR;
+    }
+    if (slot == fml_bootota_active_slot()) {
+        bsl_uart_puts("[sd] error: this package is linked for the RUNNING copy ");
+        bsl_uart_puts(fml_boot_copy_get((uint8_t)slot)->name);
+        bsl_uart_puts("\r\n");
+        bsl_uart_puts("[sd] hint : flash the other copy's package (boot-");
+        bsl_uart_puts((slot == (int)FML_BOOT_A) ? "b" : "a");
+        bsl_uart_puts(".bin)\r\n");
+        return FML_SD_ERR_ACTIVE;
+    }
+
+    const fml_boot_copy_t *c = fml_boot_copy_get((uint8_t)slot);
+    bsl_uart_puts("[sd] target boot copy ");
+    bsl_uart_puts(c->name);
+    bsl_uart_puts(" @");
+    bsl_uart_puthex(c->base);
+    bsl_uart_puts(" (inactive)\r\n");
+
+    /* 副本原地执行：Reset 只需落在自己这段区间内，和串口收包一致 */
+    rc = stream_package(c->base, c->size, c->first_sector, c->last_sector,
+                        c->base + FML_IMG_HDR_SIZE, c->base + c->size,
+                        bsl_flash_wrp_boot_region(), k_name_boot, 0, progress, 0);
+    if (rc != FML_SD_OK) {
+        return rc;
+    }
+
+    if (fml_bootslot_switch((uint8_t)slot) != 0) {
+        bsl_uart_puts("[sd] warn: boot copy written but record switch failed\r\n");
+        return FML_SD_ERR_WRITE;
+    }
+    return FML_SD_OK;
 }
 
 const char *fml_sd_strerror(int rc)
@@ -472,6 +532,8 @@ const char *fml_sd_strerror(int rc)
         return "below anti-rollback floor";
     case FML_SD_ERR_WRP:
         return "target write-protected";
+    case FML_SD_ERR_ACTIVE:
+        return "package targets the running copy";
     default:
         return "unknown";
     }

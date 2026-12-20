@@ -1,17 +1,25 @@
-/* STM32F429IGT6 bootloader 链接脚本
- * FLASH: 0x08000000 起 64 KB（扇区 0-3 = 运行区）
- *        扇区 4（0x08010000，64 KB）留给 boot 自更新的暂存区，不参与链接
- * RAM  : 0x20000000 起 128 KB（SRAM1+SRAM2，不含 CCM）
+/* STM32F429IGT6 bootloader 链接脚本 —— **副本 A**
+ * 副本 B 见 stm32f429_boot_b.ld，两份只差 MEMORY 的 ORIGIN/LENGTH，
+ * 其余段落必须逐字一致。
+ * FLASH: 0x08004080 起 48 KB - 128 B（扇区 1-3 = boot 副本 A 的 payload）
+ *        副本 A 基址 0x08004000，前 128 B 是镜像头，payload 从 +0x80 起，
+ *        所以 ORIGIN 必须是 0x08004080 而不是 0x08004000。
+ *        S0（0x08000000，16 KB）是跳板、S4（0x08010000，64 KB）是副本 B，
+ *        两者都不参与本链接：boot 只在自己这一份副本里执行，另一份由收包逻辑写。
  *
- * boot 自身 OTA 的 RAM 常驻拷贝器用 section(".data") 放在 .data 里：
- * 它靠启动时的 .data 拷贝进 RAM 才能在"擦掉自己所在扇区"时继续执行，
- * 所以 .data 段不能被优化成只读或丢弃（见 fml_bootota.c 的说明）。
+ * 为什么是 48 KB 而不是 64 KB：S0 必须整段留给跳板（跳板永远不擦，
+ * 才能在两个 boot 副本都坏掉时还能出手），S1-S3 正好 3 × 16 KB。
+ * 这是硬上限，改分区必须同时改 fml_image.h 和 check_parity.py。
+ *
+ * v1.12 起不再有 .ramfunc 搬运器：boot 升级只写非活动副本，
+ * 当前执行的代码不会在脚下被擦掉，所以没有任何代码需要搬进 RAM。
+ * .ramfunc 段仍保留（空段不影响链接与产物），供将来需要时使用。
  */
 ENTRY(Reset_Handler)
 
 MEMORY
 {
-  FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 64K
+  FLASH (rx)  : ORIGIN = 0x08004080, LENGTH = 48K - 128
   RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 128K
 }
 

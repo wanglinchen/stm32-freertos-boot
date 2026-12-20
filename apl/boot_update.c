@@ -56,24 +56,24 @@ uint8_t boot_update_target_slot(void)
 }
 
 /* ------------------------------------------------------------------ boot 包
- * 收整包到暂存区（S4）后置 pending 并复位，由下一次上电的搬运器写 S0-S3。
- * 不就地搬：搬运要擦掉正在执行代码脚下的那四个扇区。
+ * 收整包到**非活动副本**，写完切记录就生效，复位后由跳板跳过去。
+ * 不碰正在执行的这份，所以不存在"擦掉脚下代码"的问题（v1.12）。
  */
 static void boot_package_hold(void)
 {
     boot_ind_transfer();
-    bsl_uart_puts("[boot] boot-upgrade: receiving boot package into stage\r\n");
-    bsl_uart_puts("[boot] boot-upgrade: run scripts/ota-send.ps1 -Port COMx -Target boot\r\n");
+    bsl_uart_puts("[boot] boot-upgrade: receiving boot package into inactive copy\r\n");
+    bsl_uart_puts("[boot] boot-upgrade: run scripts/ota-send.ps1 -Port COM5 -Target boot\r\n");
 
     const int rc = fml_bootota_receive(boot_log_ota_progress);
     if (rc == 0) {
-        bsl_uart_puts("[boot] boot-upgrade: staged ok, rebooting to apply\r\n");
+        bsl_uart_puts("[boot] boot-upgrade: new copy committed, rebooting to apply\r\n");
         boot_ind_green(UPD_GREEN_SHOW_MS);
         bsl_reset_system();
     }
 
     boot_log_err("[boot] boot-upgrade failed", rc);
-    bsl_uart_puts("[boot] boot-upgrade: run area untouched, still on v" BOOT_VERSION_STR "\r\n");
+    bsl_uart_puts("[boot] boot-upgrade: active copy untouched, still on v" BOOT_VERSION_STR "\r\n");
     boot_ind_red();
 }
 
@@ -212,23 +212,24 @@ void boot_update_boot_sd(void)
 {
     boot_ind_transfer();
 
+    /* fml_sd_update_boot 内部写非活动副本并在校验通过后切记录，
+     * 返回 OK 就代表"下次复位跳的是新副本"，这里不需要再置任何标记。 */
     const int rc = fml_sd_update_boot(boot_log_sd_progress);
     if (rc == FML_SD_OK) {
         fml_image_info_t info;
-        if (fml_bootota_stage_check(&info) == 0) {
-            (void)fml_bootota_set_pending(info.img_ver);
-            bsl_uart_puts("[sd] boot package staged v");
+        if (fml_bootota_copy_check((uint8_t)fml_bootota_active_slot(), &info) == 0) {
+            bsl_uart_puts("[sd] boot copy v");
             bsl_uart_putu(info.img_ver);
-            bsl_uart_puts(", rebooting to apply\r\n");
         } else {
-            bsl_uart_puts("[sd] boot package staged, rebooting to apply\r\n");
+            bsl_uart_puts("[sd] boot copy");
         }
+        bsl_uart_puts(" written to inactive copy, rebooting to apply\r\n");
         boot_ind_green(UPD_GREEN_SHOW_MS);
         bsl_reset_system();
     }
 
     boot_log_err("[sd] boot package failed", rc);
-    bsl_uart_puts("[sd] boot run area untouched, still on v" BOOT_VERSION_STR "\r\n");
+    bsl_uart_puts("[sd] active boot copy untouched, still on v" BOOT_VERSION_STR "\r\n");
     boot_ind_red();
     boot_recovery_enter(1);
 }

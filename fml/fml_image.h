@@ -25,23 +25,66 @@
 
 #include <stdint.h>
 
-/* ------------------------------------------------------------- 分区地址 */
-#ifndef FML_BOOT_BASE
-#define FML_BOOT_BASE       0x08000000UL   /* boot 运行区起点（扇区 0-1） */
+/* ------------------------------------------------------------- 分区地址
+ *
+ * 128 KB 的 boot 区（S0-S4）自 v1.12 起重切成"跳板 + boot 双副本"，
+ * 设计见 docs/design/boot-recovery.md：
+ *
+ *   跳板    S0      0x08000000   16 KB   永不更新，量产开 WRP
+ *   boot A  S1-S3   0x08004000   48 KB   副本基址（128 B 头），payload 0x08004080
+ *   boot B  S4      0x08010000   64 KB   副本基址（128 B 头），payload 0x08010080
+ *   Slot A  S5-S7   0x08020000  384 KB   不变
+ *   Slot B  S8-S11  0x08080000  512 KB   不变
+ *
+ * 副本为什么带头、不烧裸 bin：跳板要读版本号和 CRC 才能选副本，裸 bin 只有向量表。
+ * 包格式沿用 mkupdate.py（与 runtime 槽完全一致），执行地址 = 副本基址 + 0x80。
+ *
+ * 旧结构（v1.11 及以前：运行区 S0-S3 64 KB + 暂存区 S4）的宏已全部删除。
+ * 现在只有"副本 A / 副本 B"两个概念，没有"当前运行区"——哪个在跑由跳板决定。
+ */
+#ifndef FML_JUMPER_BASE
+#define FML_JUMPER_BASE     0x08000000UL   /* S0，16 KB */
 #endif
-#ifndef FML_BOOT_RUN_SIZE
-#define FML_BOOT_RUN_SIZE   0x00010000UL   /* 扇区 0-3，64 KB */
+#ifndef FML_JUMPER_SIZE
+#define FML_JUMPER_SIZE     0x00004000UL
 #endif
-#ifndef FML_BOOT_STAGE_BASE
-#define FML_BOOT_STAGE_BASE 0x08010000UL   /* 扇区 4，64 KB：boot 新镜像暂存 */
+#define FML_JUMPER_SECTOR_FIRST  0U
+#define FML_JUMPER_SECTOR_LAST   0U
+
+#ifndef FML_BOOT_A_BASE
+#define FML_BOOT_A_BASE     0x08004000UL   /* S1-S3，48 KB */
 #endif
-#ifndef FML_BOOT_STAGE_SIZE
-#define FML_BOOT_STAGE_SIZE 0x00010000UL
+#ifndef FML_BOOT_A_SIZE
+#define FML_BOOT_A_SIZE     0x0000C000UL
 #endif
-#define FML_BOOT_RUN_SECTOR_FIRST   0U
-#define FML_BOOT_RUN_SECTOR_LAST    3U
-#define FML_BOOT_STAGE_SECTOR_FIRST 4U
-#define FML_BOOT_STAGE_SECTOR_LAST  4U
+#define FML_BOOT_A_SECTOR_FIRST  1U
+#define FML_BOOT_A_SECTOR_LAST   3U
+
+#ifndef FML_BOOT_B_BASE
+#define FML_BOOT_B_BASE     0x08010000UL   /* S4，64 KB */
+#endif
+#ifndef FML_BOOT_B_SIZE
+#define FML_BOOT_B_SIZE     0x00010000UL
+#endif
+#define FML_BOOT_B_SECTOR_FIRST  4U
+#define FML_BOOT_B_SECTOR_LAST   4U
+
+/** boot 副本数量：0 = A，1 = B。 */
+#define FML_BOOT_COUNT      2U
+#define FML_BOOT_A          0U
+#define FML_BOOT_B          1U
+
+/** boot 副本描述表（跳板选副本、收包、日志都从这里取地址）。 */
+typedef struct {
+    uint32_t base;        /* 副本基址 = 128 B 头所在 */
+    uint32_t size;        /* 副本区总大小（含头） */
+    uint8_t  first_sector;
+    uint8_t  last_sector;
+    const char *name;     /* "A" / "B" */
+} fml_boot_copy_t;
+
+/** 取 boot 副本描述（slot 越界返回 NULL）。 */
+const fml_boot_copy_t *fml_boot_copy_get(uint8_t slot);
 
 #ifndef FML_SLOT_A_BASE
 #define FML_SLOT_A_BASE     0x08020000UL   /* 扇区 5-7，384 KB */

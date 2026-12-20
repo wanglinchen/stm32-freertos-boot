@@ -53,6 +53,7 @@ typedef void (*fml_sd_progress_t)(uint32_t done, uint32_t total);
 #define FML_SD_ERR_VERIFY  (-8)   /* 整体校验失败（CRC32 / 未签名 / 验签不符） */
 #define FML_SD_ERR_FLOOR   (-9)   /* 版本低于防降级下限 */
 #define FML_SD_ERR_WRP     (-10)  /* 目标区被写保护 */
+#define FML_SD_ERR_ACTIVE  (-11)  /* boot 包链接在当前正在运行的副本上，不能原地写 */
 
 /** 卡与卡上包的只读概览（CLI 的 `sd` 命令用）。 */
 typedef struct {
@@ -91,8 +92,8 @@ const char *fml_sd_source_name(void);
 int fml_sd_update_slot(uint8_t slot, fml_sd_progress_t progress);
 
 /**
- * @brief 把卡上的 boot 整包写进暂存区（S2-S3）。
- * @note  成功后调用方需要 fml_bootota_set_pending()，下次上电由 boot_guard 搬运。
+ * @brief 把卡上的 boot 整包写进**非活动副本**，校验通过后切 boot 槽记录。
+ * @note  返回 OK 就代表"下次复位由跳板跳新副本"，调用方不需要再置任何标记。
  */
 int fml_sd_update_boot(fml_sd_progress_t progress);
 

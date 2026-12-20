@@ -10,7 +10,7 @@
 | --- | --- | --- | --- | --- |
 | bootloader 正常运行（运行态） | **1 Hz 闪烁** | 灭 | 灭 | 静音 |
 | 串口 / USB 升级（YMODEM 接收中） | 常亮 | 灭 | 灭 | 静音 |
-| boot 自身升级（收到 `B`，写入暂存区） | 常亮 | 灭 | 灭 | 静音 |
+| boot 自身升级（收到 `B`，写入非活动副本） | 常亮 | 灭 | 灭 | 静音 |
 | **SD 卡升级（`sdupdate` 或按住 KEY1）** | **常亮** | 灭 | 灭 | 静音 |
 | 校验通过、即将跳转 | 灭 | 常亮 300 ms | 灭 | 静音 |
 | 两槽都无可用镜像（恢复模式驻留） | 灭 | 灭 | **常亮** | **每秒 1 声，响到 IWDG 复位（约 6 s）；期间有人按串口则静音** |
@@ -49,33 +49,41 @@
 IWDG 只在故障态启动（软件启动后无法关闭）：boot 正常运行路径**不碰** IWDG，
 `fml_jump.c` 也明确不在跳转前动它，避免把 boot 与 runtime 的生命周期绑死。
 
-## 2. Flash 分区（boot 运行区 + boot 暂存区 + A/B 双槽，1 MB）
+## 2. Flash 分区（跳板 + boot 双副本 + A/B 双槽，1 MB）
 
 | 区域 | 起始地址 | 大小 | 扇区 | 说明 |
 | --- | --- | --- | --- | --- |
-| boot 运行区 | `0x08000000` | 64 KB | 0-3（4×16 KB） | 本 bootloader 实际执行的位置 |
-| boot 暂存区 | `0x08010000` | 64 KB | 4（64 KB） | boot 自身 OTA 的收包区，不执行 |
+| 跳板（jumper） | `0x08000000` | 16 KB | 0（16 KB） | 复位后第一段代码，**永不更新**，只负责"选一份 boot 副本跳过去" |
+| boot 副本 A | `0x08004000` | 48 KB | 1-3（3×16 KB） | payload 从 `0x08004080` 起 |
+| boot 副本 B | `0x08010000` | 64 KB | 4（64 KB） | payload 从 `0x08010080` 起 |
 | Slot A | `0x08020000` | 384 KB | 5-7（3×128 KB） | 镜像 A，payload 从 `0x08020080` 起 |
 | Slot B | `0x08080000` | 512 KB | 8-11（4×128 KB） | 镜像 B，payload 从 `0x08080080` 起 |
 
-两槽**非对称**是分区让位的结果：S4（64 KB）被 boot 暂存区占掉，A 只剩 S5–S7 三个 128 KB 扇区，B 从 S8 起有四个，所以 A 天然比 B 小。
+前三段合计 128 KB，与 v1.11 的"运行区 64 KB + 暂存区 64 KB"总量相同，只是重切。
+两槽**非对称**依旧：S4 被 boot 副本 B 占掉，A 只剩 S5–S7 三个 128 KB 扇区。
 
-**boot 区为什么拆成"运行 + 暂存"**（REQ-BOOT-014）：boot 自身 OTA 必须先把新包写进一个
-**不与运行区同扇区**的地方，再在启动最早期搬过去——边擦边跑会把自己擦掉。代价是运行区上限
-（v1.2 时为省空间曾压到 32 KB；v1.9 扩成 64 KB 运行 + 64 KB 暂存，`boot.bin` **27 516 B（42.0%）**（v1.8 加 USB 通道后从 18.4 KB 涨上来，
-缺陷修正补 200 B，v1.7 的 FAT32 只读解析 +2.1 KB，v1.8 的 USB CDC 再 +4.7 KB；
-同一份源码 `-O2` 要 30 816 B（94%，只剩 1.9 KB），所以 v1.8 起改 `-Os`——boot 没有性能要求，
-余量比几个周期的优化值钱）；`check_parity.py` 会守着"运行区结束地址 == 暂存区起始地址"这条首尾相接的约束。
+**为什么是"跳板 + 双副本"而不是"运行 + 暂存"**（REQ-BOOT-015）：
 
-每槽前 128 B 是升级包头，payload 紧跟其后——`SCB->VTOR` 要求向量表 128 字节对齐，
-把头放在 payload 之前正好满足，搬运/接收时不需要额外对齐处理。
+1. 旧结构的致命点不是"擦的时候自己在跑"（`.ramfunc` 拷贝器已解决），
+   而是**擦到一半掉电后没人能恢复**——`0x08000000` 处的代码正在消失，复位后取到的
+   是 `0xFFFFFFFF`，只能接 SWD。
+2. 新结构里 `0x08000000` 永远是一段完整的、互不重叠的跳板，它自己从不被擦写。
+   boot 升级只写**当前没有在执行的另一个副本**，擦写窗口永远不覆盖执行区。
+3. 掉电最坏的结果是"那个副本没写完"，跳板看到它坏了就继续跳原来的那份，板子照样启动。
+4. 代价：S0 整段 16 KB 让给跳板，boot 单副本从 64 KB 降到 48 KB（A 是硬上限），
+   且产物从 1 个变 3 个。
 
-**槽与镜像不能互换**：两个镜像链接基址不同（`0x08020080` / `0x08080080`），
-向量表、字面池里全是绝对地址，A 的 bin 写进 B 槽必然跑飞。构建时用 `-Slot a|b` 区分。
-boot 自己的镜像链接在 `0x08000000`（运行区），**它永远是写给运行区的**，
-但传输时先落在 `0x08010000`——所以 boot 包的向量表校验必须显式给范围
-（`fml_image_check_vec(base, size, info, 0x08000000, 0x08010000)`），否则会稳定报
-`reset out of range`。
+`check_parity.py` 守三条几何约束：跳板独占整个 S0、三段首尾相接、
+两个 `.ld` 的 ORIGIN/LENGTH 与 `fml_image.h` 声明一致。
+
+每段前 128 B 是升级包头，payload 紧跟其后——`SCB->VTOR` 要求向量表 128 字节对齐，
+把头放在 payload 之前正好满足。
+
+**槽与镜像不能互换，boot 副本同理**：所有镜像链接基址各不相同
+（`0x08004080` / `0x08010080` / `0x08020080` / `0x08080080`），向量表与字面池里全是绝对地址。
+boot 因此要按两个基址各链一遍（`stm32f429_boot.ld` / `stm32f429_boot_b.ld`），
+`pack.ps1 -Target boot -Slot a|b` 出两个包；收包时 boot 会验 Reset 是否落在**目标副本自己的**
+payload 区间内，拿错副本的包当场被拒。
 
 ## 3. 升级包格式（hdr v2，带签名）
 
@@ -150,32 +158,38 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 | --- | --- | --- | --- |
 | OTA 元数据副本 0/1 | `0x00` / `0x80` | 12 B ×2 | slot / btry / seq |
 | 防降级下限（floor） | `0xC0` | 12 B | `magic('FLOR') | ver_min | rsvd | crc16 | rsvd2`，CRC 覆盖前 8 B |
-| boot 待应用记录 | `0xD0` | 8 B | `magic('PEND') | ver | crc16`，CRC 覆盖前 6 B |
+| boot 槽记录 | `0x10` / `0x90` | 12 B ×2 | `magic('BTSL') | seq | slot | btry | crc16 | rsvd`，CRC 覆盖前 8 B（v1.12 新增） |
 | panic 记录 | `0xE0` | 32 B | 崩溃现场（见 8.2） |
+
+`0xD0` 的 boot 待应用记录（`'PEND'`）在 v1.12 已废弃：升级"写非活动副本 + 切记录"一步完成，
+不存在"待搬运"这个中间态。该地址现在空着，别复用给需要长期保存的东西。
 
 单条记录都是"整条写 + 回读比对"，因为它们都很小（≤32 B），页写一次就能落下，
 不需要日志式磨损均衡；EEPROM 的擦写寿命（1e6 次）对这个写入频率足够。
 
 ## 5. 启动流程
 
-1. `bsl_board_init()`：HSI 16 MHz、APB1/APB2 不分频；SysTick 1 ms；LED、蜂鸣器、EEPROM、串口 115200。
+1. **跳板**（`0x08000000`，独立工程 `boot/jumper/`）：读 EEPROM boot 槽记录 → 探两份副本
+   （magic / hdr_ver / size / CRC32 / 签名 / 向量） → 选目标（记录优先、版本兜底、btry 三次回退、
+   目标坏则改投）→ `btry+1` 落盘 → 跳进去。两份都不可用则停机（蓝灯 4 Hz + USART1 打印原因）。
+2. `bsl_board_init()`：HSI 16 MHz、APB1/APB2 不分频；SysTick 1 ms；LED、蜂鸣器、EEPROM、串口 115200。
    蜂鸣器初始化时先把 PI11 钉成"不响"电平再配成输出，避免上电咔哒一声。
-2. 蓝灯 1 Hz 闪烁 + banner（`v1.9`）+ `reset cause` + `pvd: <mV> mV, ok|LOW` + boot 区写保护状态（只警告）。
-3. **`fml_bootota_boot_guard()`：boot 自身 OTA 闸门**（§8.6）。必须排在"'任何 Flash 校验/选槽"之前：
-   它一旦搬运成功就不返回，后续代码所在的老镜像已经不存在了。
-4. 展示窗口 `FML_BOOT_BLINK_MS`（1000 ms）后，`FML_OTA_TRIGGER_MS`（400 ms）内：
-   收到 `Y` 进 app 串口升级，收到 `B` 进 boot 自身升级（收包到暂存区→置 pending→复位），
+3. 蓝灯 1 Hz 闪烁 + banner（`v1.12`）+ `reset cause` + `pvd: <mV> mV, ok|LOW` + boot 区写保护状态（只警告）。
+4. **`fml_bootslot_clear_btry()`：报到**（§8.6）。能执行到这一行就说明本副本起得来，把跳板攒的
+   回滚计数清掉。它只写 EEPROM，不依赖镜像是否有效，所以放在任何 Flash 校验之前。
+5. 展示窗口 `FML_BOOT_BLINK_MS`（1000 ms）后，`FML_OTA_TRIGGER_MS`（400 ms）内：
+   收到 `Y` 进 app 串口升级，收到 `B` 进 boot 自身升级（收包到**非活动副本** → 切记录 → 复位），
    收到 `R` 直接进恢复命令行（**v1.8**：否则两槽都健康时命令行根本没有入口，
    `usbup` / `sdupdate` / `sig` 这些命令只在"已经砖了"的时候才用得上）。
-4.1 **（v1.6）KEY1 按住**：`Y` 窗口结束后读 PA0（按下为高），按住就试一次 SD 卡自动升级
+5.1 **（v1.6）KEY1 按住**：`Y` 窗口结束后读 PA0（按下为高），按住就试一次 SD 卡自动升级
    （目标槽规则同串口：当前槽能跑就写另一槽）。放在 `Y` 窗口之后，是为了不让按键抖动挡掉串口升级；
    默认**不做**"插卡就刷"，量产每次上电都刷一遍会把调试节奏毁掉。
-5. 读元数据（`fml_meta_load`），打印 `slot / btry / seq`；无效则按 A 槽、不做回滚。
-6. 读防降级下限（`fml_floor_load`），打印 `floor: vN (anti-rollback|unset|eeprom unreadable)`。
-7. 两槽逐一 `fml_image_check`，打印各自的 `v / build / size / crc / sig` 或 `invalid`；
+6. 读元数据（`fml_meta_load`），打印 `slot / btry / seq`；无效则按 A 槽、不做回滚。
+7. 读防降级下限（`fml_floor_load`），打印 `floor: vN (anti-rollback|unset|eeprom unreadable)`。
+8. 两槽逐一 `fml_image_check`，打印各自的 `v / build / size / crc / sig` 或 `invalid`；
    校验通过但 `img_ver < floor` 的槽额外打印 `below floor vM, rejected` 并按无效处理。
-8. 选槽（见下），`btry+1` **先落盘再跳转**，然后蓝灭、绿亮 300 ms、`fml_jump_to_image(槽基址)`。
-9. 两槽都无效 → 恢复模式：红灯常亮 + 蜂鸣每秒 1 声，同时跑串口命令行（见 8.3），随时可 `upgrade` / `bootup`。
+9. 选槽（见下），`btry+1` **先落盘再跳转**，然后蓝灭、绿亮 300 ms、`fml_jump_to_image(槽基址)`。
+10. 两槽都无效 → 恢复模式：红灯常亮 + 蜂鸣每秒 1 声，同时跑串口命令行（见 8.3），随时可 `upgrade` / `bootup`。
 
 选槽规则（`apl/boot_main.c`）：
 
@@ -200,7 +214,7 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 | 串口 YMODEM | 上电 400 ms 内 `Y` / `B`，或恢复模式 `upgrade` / `bootup` | USART1（默认）或 USART3 | 开发期、产线治具、现场无卡 |
 | **SD 卡**（v1.6） | 恢复模式 `sdupdate a\|b\|boot`，或上电按住 KEY1 | 板上 J28 microSD（SDIO 1 位） | 现场维护、批量刷机、无上位机 |
 | **USB**（v1.8） | 恢复模式 `usbup a\|b\|boot`（先发 `R` 进命令行） | 板上 J83 micro-USB（OTG_HS + 片内全速 PHY，CDC-ACM） | 手边只有一根 USB 线、没有 USB 转串口 |
-| boot 自身 OTA | 以上两条通道都支持 `boot` 目标 | 暂存区 S4 | 现场升级 bootloader |
+| boot 自身 OTA | 以上两条通道都支持 `boot` 目标 | 非活动副本（A `0x08004000` / B `0x08010000`） | 现场升级 bootloader |
 
 > **交付形态只保留 USB + SD 两条**。串口 YMODEM 保留为**工装/开发通道**（治具、台架、
 > 没有 U 盘也没有 USB 线的场景），不作为产品交付需求；日志、CLI、错误现场仍然走同一路串口。
@@ -214,7 +228,8 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
   `stm32f4_regs.h` 里补了 `RCC_APB1ENR_USART3EN`。日志与升级口**必须**是同一路：
   升级时看不到日志等于瞎调。
 - 触发：上电 400 ms 窗口内收到 `Y`（app 升级）或 `B`（boot 自身升级），恢复模式下随时可用。
-- 目标：app 包写**非生效槽**（当前槽能跑）/ 原地重写（当前槽本来就坏）；boot 包固定写暂存区 S4。
+- 目标：app 包写**非生效槽**（当前槽能跑）/ 原地重写（当前槽本来就坏）；boot 包写**非活动副本**
+  （按包内 Reset 自动选，命中正在运行的那份直接拒绝）。
 - **协议传的是"整包"（128 B 头 + payload），boot 不再自己造头**——这是 v1.5 的破坏性变更：
   签名必须由打包端算，boot 现场造头等于把签名作废。旧流程发的裸 bin 与 v1 包一律被拒。
 - 流程（v1.11 调整了顺序）：发 `C` → 收块 0（文件名 + `size ver build [force]`，`size` 是**整包字节数**）→
@@ -231,13 +246,16 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 
 上位机脚本 `scripts/ota-send.ps1`（Windows 原生 `System.IO.Ports.SerialPort`，不需要装 pyserial）：
 
+> 串口 YMODEM 只是**调试/救急通道**，产品交付只走 USB 与 SD（见 §6.0 的通道表）。
+> 数据口是 USART3（向 `boot_cli` 打 `Y`/`B` 走控制台 USART1，收包走 USART3）。
+
 ```powershell
 # app 升级：先点脚本，再按 RESET（脚本会连发 3 s 的 'Y' 撞那个 400 ms 窗口）
-.\scripts\ota-send.ps1 -Port COM6 -Bin ..\build\update.bin
+.\scripts\ota-send.ps1 -Port COM5 -Bin ..\build\update.bin
 # 写 B 槽的镜像（链接在 0x08080080）
-.\scripts\ota-send.ps1 -Port COM6 -Bin ..\build\update-b.bin
-# boot 自身升级：-Target boot 会改发 'B'，并默认取 build\boot_update.bin
-.\scripts\ota-send.ps1 -Port COM6 -Target boot
+.\scripts\ota-send.ps1 -Port COM5 -Bin ..\build\update-b.bin
+# boot 自身升级：-Target boot 会改发 'B'，-Slot 选要写哪个副本（默认非活动副本）
+.\scripts\ota-send.ps1 -Port COM5 -Target boot -Slot b
 ```
 
 `-Bin` 现在可以省略（按 `-Target` 取默认包），报错文案也从"COM 口没响应"变成了
@@ -266,15 +284,16 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 写卡两种办法，任选：
 
 ```powershell
-# A. 文件模式（推荐）：格式化成 FAT32，把包改名拷进根目录
-Copy-Item boot\build\update.bin E:\RUNTIME.BIN
-Copy-Item boot\build\boot_update.bin E:\BOOT.BIN
+# A. 文件模式（推荐）：格式化成 FAT32，把包改名拷进根目录（8.3 名，全大写）
+Copy-Item build\update.bin   E:\RUNTIME.BIN
+Copy-Item build\boot_update_a.bin E:\BOOT.BIN   # 交给 A 副本设备；目标自动判定
+Copy-Item build\boot_update_b.bin E:\BOOT.BIN   # 交给 B 副本设备
 
 # B. 裸块模式：仓库自带脚本，先 -List 认盘、默认只 -DryRun，真写要 -Yes + 管理员
 boot\scripts\sdcard.ps1 -List
-boot\scripts\sdcard.ps1 -Disk 2 -Bin boot\build\update.bin -Yes
+boot\scripts\sdcard.ps1 -Disk 2 -Bin build\update.bin -Yes
 # 等效裸命令（\\.\PhysicalDriveN 是物理盘，写错盘会毁数据）
-dd if=boot\build\update.bin of=\\.\PhysicalDriveN bs=512 seek=1024 conv=notrunc
+dd if=build\update.bin of=\\.\PhysicalDriveN bs=512 seek=1024 conv=notrunc
 ```
 
 流程（`fml_sdupdate.c`，与串口通道共用校验）：
@@ -290,13 +309,15 @@ dd if=boot\build\update.bin of=\\.\PhysicalDriveN bs=512 seek=1024 conv=notrunc
    不越过卡尾（文件模式下比的是文件长度）。任何一条不满足立刻退出，**不动 Flash**。
 4. **先核 Reset 向量再擦**：包头后面 4 字节就是 payload 的 Reset 地址，必须落在目标区范围内。
    这一步专门挡"把 `BOOT.BIN` 敲成 `sdupdate a`"——擦除不可逆，必须在擦之前拦下。
+   boot 包在这一步更严：Reset 落在哪个副本区间，就写哪个副本；正好是**当前正在运行的副本**时
+   直接返回 `package targets the running copy`（`FML_SD_ERR_ACTIVE`），提示换另一份包。
 5. `img_ver < floor` → 拒绝（插卡刷旧版就是回滚漏洞，必须挡）。
-6. 暂存区目标还要查 WRP：S4 被写保护时直接报错，不浪费一次 64 KB 擦除。
+6. boot 区被 WRP 全保护时直接报错，不浪费一次 64 KB 擦除。
 7. 先**整段擦完**目标扇区，再逐块"读卡 → 写 Flash"。不能边擦边读：一次擦除（最大 128 KB 扇区）
    要 1~2 s，会把 SD 读打断，而且擦除期间取指被 Flash 拉停，SDIO 时序余量会变得很糟。
 8. 写完 `fml_image_check_vec()` 从 Flash 回读做 CRC32 + HMAC-SHA256 验签 + Reset 落点检查。
-9. app 目标 → `fml_meta_switch_slot()` 后复位；boot 目标 → `fml_bootota_set_pending()` 后复位，
-   真正的 S0-S3 搬运仍由下次上电的 `boot_guard` 完成。
+9. app 目标 → `fml_meta_switch_slot()` 后复位；boot 目标 → `fml_bootslot_switch()` 后复位，
+   下次复位由跳板跳进新副本（没有搬运步骤）。
 
 CLI（恢复模式）：
 
@@ -304,12 +325,13 @@ CLI（恢复模式）：
 sd                      # 卡类型 / 容量 / 来源（file RUNTIME.BIN 或 raw LBA 1024）/ 包信息（只读）
 sdupdate a              # 把卡上包写进 A 槽
 sdupdate b              # 写 B 槽
-sdupdate boot           # 写 boot 暂存区（下次上电搬运）
+sdupdate boot           # 写 boot 的非活动副本（按包内 Reset 自动选，正在运行的那份会被拒）
 ```
 
 失败码（`fml_sd_strerror`）：`no card` / `bad package header` / `package too big` /
 `card read failed` / `VDD too low` / `flash erase failed` / `flash write failed` /
-`crc/signature mismatch` / `below anti-rollback floor` / `target write-protected`。
+`crc/signature mismatch` / `below anti-rollback floor` / `target write-protected` /
+`package targets the running copy`。
 失败时日志会给出具体阶段，且**另一槽不会被碰**，能跑就回落过去。
 
 耗时参考（12 MHz 1 位、逐块 CMD17）：**约 0.6 ms/块**读卡 + Flash 逐字节编程（PSIZE x8，约 16 µs/字节）
@@ -363,7 +385,7 @@ M=25/N=192/P=2/Q=4 → 48 MHz**，`SW` 仍指 HSI，**系统主频、UART 分频
 ```powershell
 # 1) 进恢复命令行：上电 400 ms 内发 R（脚本里连发即可），或在板子已砖时自动进
 # 2) 起 USB 设备（8 s 等主机枚举）
-boot> usbup a          # 也支持 b / boot；boot 目标走暂存区+复位搬运
+boot> usbup a          # 也支持 b / boot；boot 目标写非活动副本后切记录（无搬运）
 [usb] starting cdc device (48 mhz from hse) ...
 [usb] enumerated: host shows a new COM port
 # 3) 在 PC 上找到新增的 COM 口，发包（-NoTrigger：触发已由 usbup 完成，不再发 'Y'）
@@ -398,9 +420,9 @@ boot> usbup a          # 也支持 b / boot；boot 目标走暂存区+复位搬�
 
 细节与验收见 `docs/reqs/boot-safety.md`（REQ-SAFE-001）：
 
-1. **boot 区写保护**：`scripts/protect.ps1` 有三个档位——
-   `-Action enable` 保护 S0-S4（app 跑飞误擦 boot 会得到 `WRPERR`，但 boot 自更新也一起废掉）；
-   `-Action run` 只保护 S0-S3 运行区（**推荐**：运行区锁死，暂存区 S4 留作升级通道）；
+1. **boot 区写保护**：`scripts/protect.ps1` 三个档位——
+   `-Action enable` 保护 S0-S4（app 跑飞误擦 boot 会得到 `WRPERR`，但 boot OTA 也一起废掉）；
+   `-Action jumper` 只保护跳板 S0（**量产推荐**：跳板冻结、两个副本仍可 OTA）；
    `-Action disable` 解除。boot 自己不修改选项字节，只在启动时读 OPTCR 报一句状态。
 2. **IWDG 正常运行归 app**：boot 正常路径不启动 IWDG，`fml_jump_to_image()` 也不碰它；
    唯一例外是故障驻留环（`bsl_wdt_start_fault()`，6 s 不喂，靠复位收场，v1.10）。
@@ -443,17 +465,17 @@ runtime 崩溃时把现场写进 EEPROM，boot 下次上电打印出来，解决
 | `floor` | 查防降级下限 |
 | `floor <n>` | 把下限提到 `n`（拒绝 `n` 大于两槽最高有效版本，避免一键自锁） |
 | `floor 0` | 清除下限 |
-| `sig` | 重算并打印两槽的验签结果 |
-| `bootup` | 进 boot 自身升级（收包到暂存区 → 置 pending → 复位） |
-| `bootinfo` | 看暂存区 boot 包与 pending 记录 |
-| `bootclear` | 清 pending 记录（放弃已暂存的 boot 升级） |
+| `sig` | 重算并打印两槽与两个 boot 副本的验签结果 |
+| `bootup` | 进 boot 自身升级（收包到非活动副本 → 切记录 → 复位） |
+| `bootinfo` | 看 boot 槽记录（active / btry / seq）与两个副本各自的版本、CRC、签名状态 |
+| `bootclear` | 清 boot 槽记录（跳板回退到"按版本号选"，两份副本的内容不动） |
 | `panic` / `pclear` | 查看 / 清除 panic 记录 |
 | `sd` | 看 SD 卡类型、容量、包来源（文件 / 裸块）与包信息（只读，v1.6，v1.7 加来源行） |
 | `sdupdate a\|b` | 把卡上的整包写进 A/B 槽，写元数据后复位（v1.6） |
-| `sdupdate boot` | 把卡上的 boot 整包写进暂存区并置 pending（v1.6） |
+| `sdupdate boot` | 把卡上的 boot 整包写进**非活动副本**，按包内 Reset 自动选，正在运行的那份会被拒（v1.6 / v1.12 改） |
 | `usb` | 只看 USB 设备状态 / 协商速率 / 收发包数（**不启动**，见 6.3 的互斥说明） |
 | `usbup a\|b` | 起 USB CDC 虚拟串口，用 YMODEM 把整包写进 A/B 槽（v1.8） |
-| `usbup boot` | 起 USB CDC，把 boot 整包写进暂存区并置 pending（v1.8） |
+| `usbup boot` | 起 USB CDC，把 boot 整包写进非活动副本并切记录（v1.8 / v1.12 改） |
 | `upgrade` | 进 app 的 YMODEM 接收 |
 | `faulttest` | 自检：立刻武装 IWDG 并 1 Hz 鸣叫，约 6 s 后看门狗复位（验证"响到复位"这条规则，v1.10） |
 | `reboot` | 软复位 |
@@ -551,7 +573,7 @@ v1.10 及以前的 floor 只在**启动选槽**时生效：降级包能一路传
 ```
 
 - 只对 **app 槽**生效（`fml_ota_target_t.check_floor = 1`，由 `fml_ota_target_from_slot()` 置位）。
-  boot 暂存区的目标置 0：boot 包与 app 是两套版本号，拿 app 的下限去卡 boot 包必然误拒。
+  boot 副本的目标置 0：boot 包与 app 是两套版本号，拿 app 的下限去卡 boot 包必然误拒。
 - 版本取块 0 的**声明值**。这个值必须与包头一致，所以 `ota-send.ps1` 改成直接从包头的
   `img_ver@6` / `build_id@20` 读（以前默认写 `ver=1`，实际包可能是 v9——两边不一致时
   "预检"会按错的值判断）。`-Ver` 仍可强制覆盖，但会打印不一致告警。
@@ -587,43 +609,42 @@ v1.10 及以前的 floor 只在**启动选槽**时生效：降级包能一路传
 - 边界（必须写清楚）：对称密钥在固件里可被读出，所以它防**伪造包**，不防**提取密钥**；
   真要做到后者需要 RDP + 安全启动，不在本期范围。
 
-### 8.6 boot 自身 OTA（v1.5）
+### 8.6 boot 自身 OTA（v1.5 起，v1.12 换结构）
 
-需求 REQ-BOOT-014。没有它，改一次 boot 就得把板子拆下来接 SWD——现场设备等于不可维护。
+需求 REQ-BOOT-014（旧结构）/ REQ-BOOT-015（现结构）。没有它，改一次 boot 就得把板子拆下来接 SWD。
 
-**为什么必须"暂存 + 重启再搬"**：擦 S0 时 CPU 正在从 S0 取指，擦完自己就没了。
-所以收包先落 S4，真正的搬运压缩成一段**不依赖 Flash** 的 RAM 常驻代码，在启动最早期执行。
+**v1.12 的结构**：跳板 + boot 双副本，**升级只写非活动副本**，写完切 EEPROM 记录就生效，
+下次复位由跳板跳过去。没有任何代码需要搬进 RAM——正在执行的那份副本全程不被动。
 
-- 状态记录：EEPROM `0xD0` 起 8 B `magic('PEND') | ver | crc16`，CRC 覆盖前 6 B。
-- 收包：`fml_bootota_receive()` 把整包写到 `0x08010000`，用
-  `fml_image_check_vec(base, size, &info, 0x08000000, 0x08010000)` 校验——
-  **Reset 必须落在运行区而不是暂存地址**，这是 boot 包与 app 包最大的区别。
-  暂存区若被写保护（`protect.ps1 -Action enable`），会先打印明确提示再返回失败，
-  而不是等擦除报一个笼统的错误。
-- 启动闸门 `fml_bootota_boot_guard()`：
+- 状态记录：`fml_bootslot.c`，EEPROM `0x10` / `0x90` 双副本各 12 B
+  （`magic('BTSL') | seq | slot | btry | crc16 | rsvd`，CRC 覆盖前 8 B）。
+  写法则与 `fml_meta` 一致：只覆盖较旧那份 + 回读校验，任何时刻至少留一份完整记录。
+- 选哪个副本（跳板侧，见 §8.6 末与 `docs/design/boot-recovery.md` §4.2）：
+  记录优先 → 记录无效按镜像版本 → 两份都不可用则停机。
+- 收包：`fml_bootota_receive()` 目标 = `1 - 当前活动副本`，
+  校验用 `fml_image_check_vec(base, size, &info, base+128, base+size)`——
+  **Reset 必须落在目标副本自己的 payload 区间**（它就在原地执行，不搬家）。
+  boot 区被写保护（`protect.ps1 -Action enable/jumper`）时先打印明确提示再返回失败。
+- SD 路径更聪明：`fml_sd_update_boot()` 先读包头，按 Reset 落在哪个副本决定写哪一份，
+  卡上只放一个 `BOOT.BIN`；若包正好是当前运行的副本，返回 `FML_SD_ERR_ACTIVE` 并提示换另一份。
+- `btry`（回滚计数）：跳板每次跳转前 +1 并落盘，boot 初始化完成即 `fml_bootslot_clear_btry()` 清零；
+  连续 3 次没清掉 = 这份副本起不来，跳板换另一份。
 
-| 情况 | 动作 |
+| 情况（旧结构，已删除） | v1.12 对应行为 |
 | --- | --- |
-| 无 pending 记录 | 正常启动 |
-| 暂存区包校验失败 | 清记录 + 告警 + 正常启动（坏包不能把板子拖住） |
-| 运行区 CRC 已等于暂存 payload | 说明上次搬运成功、只是没清记录 → 清记录 |
-| 运行区被写保护 | **保留**记录 + 提示先 `protect.ps1 -Action disable` |
-| 其余 | 关中断，调 RAM 拷贝器 |
+| 无 pending 记录 | 无记录 → 跳板按版本选 A，boot 启动后不写任何标记 |
+| 副本包校验失败 | 写非活动副本失败 → 返回错误，活动副本与记录都不动 |
+| 运行区 CRC 已等于暂存 payload | 不存在这个状态：没有"待搬运" |
+| 运行区被写保护 | 目标副本被写保护 → 收包前就报错 |
+| 其余（关中断调 RAM 拷贝器） | 无拷贝器：擦的永远是另一份副本 |
 
-- RAM 拷贝器 `fml_bootota_copy_ram()`：`__attribute__((noinline, section(".ramfunc")))`，
-  自己实现 unlock / 擦 S0-S3 / 32 位编程 / 回读比对，**只用寄存器和立即数，不调用任何
-  Flash 里的函数**（`nm` 可验：`fml_bootota_copy_ram` 在 `0x200006FC`）。成功后置
-  `SCB->VTOR = 0x08000000`、`msr msp`、`bx pc` 直接进新镜像，**不返回**。
-  失败返回 `0xE1` 电压低 / `0xE2` 擦除错 / `0xE3` 写错 / `0xE4` 回读不一致。
-- `.ramfunc` 的落地方式：链接脚本新增 `>RAM AT> FLASH` 的段与 `_sramfunc/_eramfunc/_siramfunc`，
-  `startup_stm32f429xx.s` 在 `.bss` 清零之后做一次拷贝。**不能**用 `section(".data")`：
-  实测会触发 `dwarf line number information for .data ignored` + `.LVU* undefined symbol` 编译失败。
-- 调用点还有一个链接器副产物：`__fml_bootota_copy_ram_veneer @0x080032E8`（BL 超出 ±16 MB 长跳范围），
-  它在擦除**之前**就被执行，安全。
-- **掉电窗口（保持本结构则不可消除）**：关卡"擦掉 S0 之后、写满之前"掉电，运行区就是半成品，只能接 SWD 恢复。
-  F429 的双 bank 是**选项字节 `DB1M` 可选项**（1 MB 型号专用，RM0090 Table 17），不是硬件缺失；但复位向量永远从 bank1 的 `0x08000000` 取，而 boot 运行区 S0-S3 就在 bank1，擦 S0 时无法从该 bank 取指，切双 bank 也消不掉这个窗口（详见 §10 与 roadmap）。
-  **换结构能消掉**：`docs/design/boot-recovery.md` 给出"跳板 16 KB + boot A 48 KB + boot B 64 KB"的重切方案，
-  升级只写非活动副本、永不擦正在执行的扇区，总量不变（未实施）。产品侧的兜底仍是"升级时保证供电"。
+**旧结构（v1.11，已删除）留档**：`fml_bootota_copy_ram()` 是 `.ramfunc` 拷贝器，
+自己实现 unlock / 擦 S0-S3 / 编程 / 回读，成功后 `msr msp` + `bx pc` 进新镜像不返回；
+掉电窗口"擦掉 S0 之后、写满之前"不可消除，只能 SWD 恢复——这正是换结构的原因。
+`.ramfunc` 段与 `startup` 里的拷贝代码保留为空段（不影响产物），供将来需要时使用。
+
+**跳板的代价**：S0 一旦开 WRP 就永久冻结，跳板 bug 只能 SWD 解除 WRP 重烧。
+所以跳板按"冻结代码"标准写：无动态分配、无协议栈、无浮点、路径可穷举（实测 2743 B / 4 KB 预算）。
   这是接受该项需求时明确拍板的代价。
 
 
@@ -733,76 +754,78 @@ A/B 槽逐槽验签与 CRC、选槽、跳转、runtime 侧 `VTOR` 重设、FreeR
 
 ```powershell
 cd boot
-.\scripts\build.ps1 -Uart 1                           # -> build\boot.elf / boot.bin（USART1 升级口）
-.\scripts\build.ps1 -Uart 3                           # 同上的 USART3 变体（只换升级/日志口）
+.\scripts\build.ps1                                   # -> build\boot-a.bin / boot-b.bin（两份副本）
+.\scripts\build.ps1 -Slot a                           # 只出副本 A
 cd ..\runtime
 .\scripts\build.ps1 -Jobs 4                           # A 槽镜像 -> runtime.bin
 .\scripts\build.ps1 -Slot b -Jobs 4                   # B 槽镜像 -> runtime-b.bin
 cd ..\boot
 .\scripts\pack.ps1              # A 槽包：默认取 runtime.bin      -> update.bin
 .\scripts\pack.ps1 -Slot b      # B 槽包：默认取 runtime-b.bin    -> update-b.bin
-.\scripts\pack.ps1 -Target boot -Ver 6   # boot 自更新包：取 build\boot.bin -> boot_update.bin
-.\scripts\flash.ps1 -Mode all -DryRun                 # 先看要执行的 OpenOCD 命令
-.\scripts\flash.ps1 -Mode all                         # 全片擦除 + boot + B 槽镜像
-.\scripts\flash.ps1 -Mode a                           # 只换 A 槽（0x08020000）
-.\scripts\flash.ps1 -Mode b                           # 只换 B 槽（0x08080000）
-.\scripts\protect.ps1 -Action query|enable|run|disable   # boot 区写保护
+.\scripts\pack.ps1 -Target boot -Slot a -Ver 13   # boot 副本 A 包 -> boot_update_a.bin
+.\scripts\pack.ps1 -Target boot -Slot b -Ver 13   # boot 副本 B 包 -> boot_update_b.bin
+.\scripts\flash.ps1 -Mode migrate -DryRun             # v1.11 -> v1.12 一次性迁移，先看命令
+.\scripts\flash.ps1 -Mode migrate                     # 先烧副本 A、再烧跳板（不动 app 槽）
+.\scripts\flash.ps1 -Mode all                         # 全片擦除 + 跳板 + 副本 A + B 槽镜像
+.\scripts\flash.ps1 -Mode jumper|boota|bootb          # 只换某一段
+.\scripts\flash.ps1 -Mode a|b                         # 只换 app 槽（0x08020000 / 0x08080000）
+.\scripts\protect.ps1 -Action query|enable|jumper|disable   # boot 区写保护
 ```
 
-`-Mode` 是 `all` / `boot` / `a` / `b`（`update` 已随 staging 取消）；`all` 默认用 `update-b.bin`。
-`pack.ps1 -Target boot` 会额外校验 Reset 落在 `0x08000000..0x08010000`，防止把 app 包当 boot 包打。
+`-Mode` 是 `all` / `migrate` / `jumper` / `boota` / `bootb` / `a` / `b`。
+**`-Mode boot` 已废弃并会直接报错**：`boot.bin` 现在链接在 `0x08004080`，
+烧到 `0x08000000` 会整体错位 128 B（旧脚本的习惯命令，必须拦住）。
+`pack.ps1 -Target boot` 会校验 Reset 落在任一副本的 payload 区间，防止把 app 包当 boot 包打。
 
-### 9.1 为什么 boot 有两个产物
+### 9.1 为什么每个副本各有 2 个产物
 
 | 产物 | 形态 | 唯一用途 |
 |---|---|---|
-| `build\boot.bin` | 裸镜像，首 8 字节 = MSP + Reset | 写进运行区 `0x08000000`（SWD 烧录、救砖） |
-| `build\boot_update.bin` | 128 B 头 + 同一份 payload | 进升级通道（卡上 `BOOT.BIN`、boot OTA、串口） |
+| `build\boot-a.bin` / `boot-b.bin` | 裸镜像，首 8 字节 = MSP + Reset | 不直接烧：它就是副本的 payload |
+| `build\boot_update_a.bin` / `_b.bin` | 128 B 头 + 同一份 payload | 进升级通道（卡上 `BOOT.BIN`、boot OTA、串口），也用于 `-Mode boota/bootb` 整包烧写 |
 
-这不是冗余：Cortex-M 复位固定从 `0x08000000` 取 MSP、`+4` 取 Reset，运行区里带上 128 B 头，
-复位后取到的是 `'BOOT'` 魔数当栈顶，一秒都跑不起来。反过来升级通道要的就是带头包（版本 / size / crc / 签名都在头里）。
-两者必须是**同一份 payload 的两个化身**——下面两条护栏就是守这件事的。
+副本区间是 `[128 B 头][payload]`，所以烧副本一律写**整包**（不剥头）；
+剥头只在"要把 payload 单独放到别处"时才需要，v1.12 已经不需要这个动作。
 
-- `build.ps1` 链接成功后自动比对 `build\boot_update.bin` 的包头与当前 `boot.bin`：
+两份 payload 来自同一份源码、按两个基址各链一遍（`stm32f429_boot.ld` / `_b.ld`），
+所以 `boot-a.bin` 与 `boot-b.bin` 尺寸相同（当前 29156 B）但内容不同。
+
+- `build.ps1` 链接成功后自动比对 `boot_update_a.bin` / `_b.bin` 的包头与对应 `boot-{a,b}.bin`：
   - 包头 `crc32` 与包内 payload 实测不符 → **ERROR 包自身损坏**；
-  - 包头 `size`/`crc32` 与当前 `boot.bin` 不符 → **WARN 包已过期**（改完代码忘了重打，拷上卡就是刷旧固件），
+  - 包头 `size`/`crc32` 与当前 bin 不符 → **WARN 包已过期**（改完代码忘了重打，拷上卡就是刷旧固件），
     并打印重打命令。
-- `flash.ps1 -Mode boot -FromPackage`：不吃裸 `boot.bin`，改吃 `build\boot_update.bin`——
-  先 `mkupdate.py --dump` 全验（magic/CRC/签名）→ 验 `128+size == 文件长`、payload 的 Reset 落在
-  `0x08000000..0x0800FFFF`、payload ≤ 64 KB → 剥头到 `out\tmp\boot_payload.bin` → 烧写并校验。
-  适合"手上只有包、想知道它到底能不能进运行区"的场景；日常开发仍走默认的裸 `boot.bin`。
 
 **写保护与烧录的先后关系**：启用 WRP 后全片擦除会报 `WRPERR`，
-标准流程是"`disable` → 烧 → `run`"。用 `enable`（S0-S4 全保护）会让 boot 自更新失效，
-因为暂存区写不进去——这是两个档位存在的全部理由。
+标准流程是"`disable` → 烧 → `jumper`（或 `enable`）"。用 `enable`（S0-S4 全保护）会让 boot OTA 失效，
+因为两个副本都收不了包——这正是 `jumper` 档存在的理由。
 
 改源文件时记得同时更新 `project/Makefile` 的 `SRCS` 与 `scripts/build.ps1` 的 `$Sources`。
 
-两侧共用的 EEPROM 布局（元数据 / floor / boot-pending / panic）与分区地址改完必须跑一次一致性检查：
+两侧共用的 EEPROM 布局（元数据 / floor / boot 槽记录 / panic）与分区地址改完必须跑一次一致性检查：
 
 ```powershell
 python boot\tools\check_parity.py    # 退出码 0=一致；1=差异，会打印是哪一项
 ```
 
-它现在守的东西：区域不重叠、逐段不越 256 B、`CRC_SPAN <= REC_SIZE`、
-分区首尾相接（run+run_sz==stage、stage+stg_sz==A、A+a_sz==B、B 不越 1 MB）、
+它现在守的东西：区域不重叠、逐段不越 256 B、`CRC_SPAN <= REC_SIZE`、boot 槽记录 8 B 页对齐、
+五段分区首尾相接（跳板 → bootA → bootB → A 槽 → B 槽，B 不越 1 MB）、
+**两个 `.ld` 的 ORIGIN/LENGTH 与 `fml_image.h` 对齐**，
 以及 `mkupdate.py` 的 `HDR_SIZE`/`SIG_OFF` 与 C 侧 `fml_image_hdr_t` 对齐。
 
-当前 boot 体积（`-Uart 1`，v1.10）：`text 27472 B`，`boot.bin 27488 B`（运行区 64 KB 的 41.9%）；
-`-Uart 3` 变体 26084 B（v1.9 值，v1.10 只多 `bsl_wdt.c` + `faulttest`，约 400 B）。两者都是 0 error 0 warning
-（链接期用 `-Wl,--no-warn-rwx-segments` 消掉 `LOAD segment with RWX permissions` 噪音）。
+当前 boot 体积（v1.12，`-Os`，两份副本同尺寸）：`text 29140 B / data 16 B / bss 7080 B`，
+`boot-a.bin 29156 B` = 副本 A 容量（49024 B）的 **59.5%**，`boot-b.bin` = 副本 B（65408 B）的 44.6%。
+比 v1.11 的 28920 B 多 236 B：`fml_sdupdate.c` 里 SD 路径的"按包选副本 + 拒绝自身副本"逻辑。
+新增代码没有 `.ramfunc`（搬运器已删）。
+（链接期用 `-Wl,--no-warn-rwx-segments` 消掉 `LOAD segment with RWX permissions` 噪音。）
 
-v1.6 的 SD 卡通道吃掉约 4.6 KB：`bsl_sd.c`（认卡 + 读块）+ `fml_sdupdate.c`（落盘 + 校验胶水）；
-§8.7 的缺陷修正再补 200 B，§8.9 的 FAT32 只读解析 +2.1 KB，v1.8 的 USB CDC 约 2.5 KB 代码
-（`-Os` 之后净增 680 B，因为全工程同时缩了 4.1 KB）。v1.9 把运行区扩到 64 KB 后**剩余约 38 KB**——下一轮若真要做
-"stub + DB1M + 分区重排"（运行区 32→48 KB），这点余量刚好够 ST 的 USB 栈以外的所有东西，
-但**装不下第二个协议栈**，这也是拒绝 DFU/网络栈的硬理由。
+### 9.3 v1.9 上板实测（历史记录，结构已被 v1.12 取代）
 
-### 9.3 v1.9 上板实测（64 KB 分区 + boot 自更新搬运）
+> 下面这条链路是**旧结构**（运行区 64 KB + 暂存区 S4 + RAM 拷贝器）的实测记录，
+> 保留作为"为什么必须换结构"的一手证据。v1.12 的对应验证见
+> `docs/design/boot-recovery.md` §10（T1–T7，尚未上板）。
 
-分区重排不是改几个宏就完事：**RAM 搬运器原来只擦 S0-S1 两个 16 KB 扇区**，运行区扩到
-S0-S3 后如果不跟着改，擦完前 32 KB 就往下写，S2/S3 里的旧内容会把新 boot 覆盖成半成品。
-本轮把擦除循环改成 `FML_BOOT_RUN_SECTOR_FIRST..LAST`，并用下面这条链路在板子上跑通：
+旧结构下 `flash.ps1 -Mode boot` 才是对的（那时的 `boot.bin` 就链接在 `0x08000000`），
+脚步记录如下：
 
 | 步骤 | 命令 | 实测输出 |
 | --- | --- | --- |

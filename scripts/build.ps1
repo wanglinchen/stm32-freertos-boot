@@ -1,13 +1,21 @@
 ﻿# 构建 bootloader（Windows / PowerShell，不依赖 make）
 #
-#   .\scripts\build.ps1
+#   .\scripts\build.ps1                 # 两份副本都出：boot-a.bin（48 KB 位）+ boot-b.bin（64 KB 位）
+#   .\scripts\build.ps1 -Slot a         # 只出副本 A
+#   .\scripts\build.ps1 -Slot b         # 只出副本 B
+#
+# 为什么要两份镜像：副本 A 在 0x08004080、副本 B 在 0x08010080，向量表和字面池里
+# 全是绝对地址，同一份源码必须按各自的基址链接两遍——和 runtime 的 A/B 槽同理。
+# 收包时 boot 会验"Reset 落在目标副本自己的区间内"，拿错副本的包当场被拒。
 #
 # 串口分工是固定的，没有编译开关（见 bsl/bsl_board.h "串口分工"）：
 #   USART1 PA9/PA10   控制台/日志，只出日志、只收命令，不搬升级数据
 #   USART3 PC10/PC11  升级数据口，YMODEM 整包 / SD 预置包走这里
 #
-# 产物：build\boot.elf / boot.bin / boot.hex / boot.map
-param()
+# 产物：build\boot-{a,b}.{elf,bin,hex,map}
+param(
+    [ValidateSet('a', 'b', 'both')][string]$Slot = 'both'
+)
 $ErrorActionPreference = 'Stop'
 
 $BootRoot = Split-Path -Parent $PSScriptRoot
@@ -57,6 +65,7 @@ $Sources = @(
     'fml\fml_sign.c'
     'fml\fml_floor.c'
     'fml\fml_bootota.c'
+    'fml\fml_bootslot.c'
     'fml\fml_sdupdate.c'
     'fml\fml_fat32.c'
     'project\startup_stm32f429xx.s'
@@ -74,30 +83,49 @@ $Cflags = @(
 
 $LdFlags = @(
     '-mcpu=cortex-m4', '-mthumb', '-mfloat-abi=soft'
-    "-T$(Join-Path $BootRoot 'project\stm32f429_boot.ld')"
     '-nostartfiles', '-Wl,--gc-sections'
-    "-Wl,-Map=$(Join-Path $BuildDir 'boot.map')"
     '-specs=nano.specs', '-specs=nosys.specs'
-    # .ramfunc 的 VMA 在 RAM、LMA 在 Flash，RWX 段是这套做法的正常结果
     '-Wl,--no-warn-rwx-segments'
 )
 
-$Elf = Join-Path $BuildDir 'boot.elf'
-Write-Host "[build] compiling $($Sources.Count) sources ..." -ForegroundColor Cyan
-& $Gcc @Cflags @Sources @LdFlags -o $Elf
-if ($LASTEXITCODE -ne 0) { throw "编译失败（exit $LASTEXITCODE）" }
-
-& $Objcopy -O binary $Elf (Join-Path $BuildDir 'boot.bin')
-& $Objcopy -O ihex   $Elf (Join-Path $BuildDir 'boot.hex')
-
-& $Size $Elf
-$binLen = (Get-Item (Join-Path $BuildDir 'boot.bin')).Length
-Write-Host ("[build] boot.bin = {0} bytes (运行区 S0-S3 64 KB 的 {1:P1}, log=USART1 up=USART3)" -f $binLen, ($binLen / 64KB))
-if ($binLen -gt 64KB) {
-    Write-Host "[build] ERROR: boot.bin 超过运行区 64 KB，自更新搬运会截断" -ForegroundColor Red
-    throw "boot image too large for run area"
+# 每个副本一个链接脚本、一个大小上限、一组产物名。
+# 上限就是 fml_image.h 里声明的副本大小减 128 B 镜像头，超了 boot 就装不进自己的副本。
+$CopyDef = @{
+    a = @{ Ld = 'project\stm32f429_boot.ld';   Max = (48KB - 128); Base = 0x08004000; Name = 'A（S1-S3, 48 KB）' }
+    b = @{ Ld = 'project\stm32f429_boot_b.ld'; Max = (64KB - 128); Base = 0x08010000; Name = 'B（S4, 64 KB）' }
 }
-Write-Host "[build] ok -> $BuildDir\boot.elf" -ForegroundColor Green
+
+function Build-Copy([string]$copy) {
+    $def  = $CopyDef[$copy]
+    $ld   = Join-Path $BootRoot $def.Ld
+    $elf  = Join-Path $BuildDir "boot-$copy.elf"
+    $bin  = Join-Path $BuildDir "boot-$copy.bin"
+    $map  = Join-Path $BuildDir "boot-$copy.map"
+
+    Write-Host "[build] compiling $($Sources.Count) sources for copy $copy ..." -ForegroundColor Cyan
+    & $Gcc @Cflags @Sources @LdFlags "-T$ld" "-Wl,-Map=$map" -o $elf
+    if ($LASTEXITCODE -ne 0) { throw "编译失败（copy $copy, exit $LASTEXITCODE）" }
+
+    & $Objcopy -O binary $elf $bin
+    & $Objcopy -O ihex   $elf (Join-Path $BuildDir "boot-$copy.hex")
+    # size 的输出必须 Out-Host：留在管道里会被当成函数返回值，
+    # 调用方拿到的就是"size 表格 + 路径"的数组
+    & $Size $elf | Out-Host
+
+    $len = (Get-Item $bin).Length
+    Write-Host ("[build] boot-{0}.bin = {1} bytes / {2} B 上限（{3:P1}, 副本 {4}）" -f `
+            $copy, $len, $def.Max, ($len / $def.Max), $def.Name)
+    if ($len -gt $def.Max) {
+        Write-Host "[build] ERROR: boot-$copy.bin 超过副本容量，收包会被判 TOOBIG" -ForegroundColor Red
+        throw "boot image too large for copy $copy"
+    }
+    return $bin
+}
+
+$built = @{}
+if ($Slot -in @('a', 'both')) { $built['a'] = Build-Copy 'a' }
+if ($Slot -in @('b', 'both')) { $built['b'] = Build-Copy 'b' }
+Write-Host "[build] ok -> $BuildDir\boot-{a,b}.elf" -ForegroundColor Green
 
 # 升级包与 boot.bin 的一致性检查（两种失败各有不同的后果）：
 #   1) 包头声明的 size/crc 与当前 boot.bin 不同 → 包是上一轮打的"过期包"，
@@ -120,28 +148,32 @@ function Get-Crc32([byte[]]$Bytes) {
     return [uint32]([int64]$acc -bxor 4294967295)
 }
 
-$Pkg = Join-Path $BuildDir 'boot_update.bin'
-if (Test-Path $Pkg) {
-    $pb = [IO.File]::ReadAllBytes($Pkg)
-    if ($pb.Length -gt 128) {
-        $pkgSize = [BitConverter]::ToUInt32($pb, 8)
-        $pkgCrc = [BitConverter]::ToUInt32($pb, 12)
-        $pkgVer = [BitConverter]::ToUInt16($pb, 6)
-        $binCrc = Get-Crc32 ([IO.File]::ReadAllBytes((Join-Path $BuildDir 'boot.bin')))
-        $plCrc = Get-Crc32 ($pb[128..($pb.Length - 1)])
+$PkgNames = @{ a = 'boot_update_a.bin'; b = 'boot_update_b.bin' }
+foreach ($copy in $built.Keys) {
+    $Pkg = Join-Path $BuildDir $PkgNames[$copy]
+    $Bin = $built[$copy]
+    if (-not (Test-Path $Pkg)) { continue }
 
-        if ($pkgCrc -ne $plCrc) {
-            Write-Host ("[build] ERROR: build\boot_update.bin 自身损坏" ) -ForegroundColor Red
-            Write-Host ("        包头 crc=0x{0:X8}，payload 实测 0x{1:X8}（重打：.\scripts\pack.ps1 -Target boot）" -f $pkgCrc, $plCrc) -ForegroundColor Red
-        }
-        elseif (($pkgSize -ne $binLen) -or ($pkgCrc -ne $binCrc)) {
-            Write-Host ("[build] WARN: build\boot_update.bin 已过期" ) -ForegroundColor Yellow
-            Write-Host ("        包内 v{0} size={1} crc=0x{2:X8}，当前 boot.bin size={3} crc=0x{4:X8}" -f `
-                    $pkgVer, $pkgSize, $pkgCrc, $binLen, $binCrc) -ForegroundColor Yellow
-            Write-Host ("        要出卡上的 BOOT.BIN 就重打：.\scripts\pack.ps1 -Target boot -Ver <n>" ) -ForegroundColor Yellow
-        }
-        else {
-            Write-Host ("[build] 升级包与 boot.bin 一致（v{0}, crc=0x{1:X8}）" -f $pkgVer, $pkgCrc) -ForegroundColor DarkGray
-        }
+    $pb = [IO.File]::ReadAllBytes($Pkg)
+    $pkgSize = [BitConverter]::ToUInt32($pb, 8)
+    $pkgCrc  = [BitConverter]::ToUInt32($pb, 12)
+    $pkgVer  = [BitConverter]::ToUInt16($pb, 6)
+    $binLen  = (Get-Item $Bin).Length
+    $binCrc  = Get-Crc32 ([IO.File]::ReadAllBytes($Bin))
+    $plCrc   = Get-Crc32 ($pb[128..($pb.Length - 1)])
+
+    if ($pkgCrc -ne $plCrc) {
+        Write-Host ("[build] ERROR: build\{0} 自身损坏" -f $PkgNames[$copy]) -ForegroundColor Red
+        Write-Host ("        包头 crc=0x{0:X8}，payload 实测 0x{1:X8}（重打：.\scripts\pack.ps1 -Target boot -Slot {2}）" -f `
+                $pkgCrc, $plCrc, $copy) -ForegroundColor Red
+    }
+    elseif (($pkgSize -ne $binLen) -or ($pkgCrc -ne $binCrc)) {
+        Write-Host ("[build] WARN: build\{0} 已过期" -f $PkgNames[$copy]) -ForegroundColor Yellow
+        Write-Host ("        包内 v{0} size={1} crc=0x{2:X8}，当前 boot-{5}.bin size={3} crc=0x{4:X8} -> 重打：.\scripts\pack.ps1 -Target boot -Slot {5} -Ver <n>" -f `
+                $pkgVer, $pkgSize, $pkgCrc, $binLen, $binCrc, $copy) -ForegroundColor Yellow
+    }
+    else {
+        Write-Host ("[build] 升级包 boot_update_{5}.bin 与 boot-{5}.bin 一致（v{0}, crc=0x{1:X8}）" -f `
+                $pkgVer, $pkgCrc, 0, 0, 0, $copy) -ForegroundColor DarkGray
     }
 }

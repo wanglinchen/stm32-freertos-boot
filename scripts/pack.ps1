@@ -2,12 +2,16 @@
 #
 #   .\scripts\pack.ps1                        # 默认：A 槽 app，取 runtime.bin
 #   .\scripts\pack.ps1 -Slot b                # 默认：B 槽 app，取 runtime-b.bin
-#   .\scripts\pack.ps1 -Target boot -Ver 5    # 打 boot 整包：取 boot\build\boot.bin
+#   .\scripts\pack.ps1 -Target boot -Slot a -Ver 13   # boot 包（写副本 A）：取 build\boot-a.bin
+#   .\scripts\pack.ps1 -Target boot -Slot b -Ver 13   # boot 包（写副本 B）：取 build\boot-b.bin
 #   .\scripts\pack.ps1 -Bin <app.bin> -Slot b -Out .\build\update.bin -Ver 2
 #
 # -Slot 决定默认输入/输出与烧录提示：A 槽镜像必须用链接在 0x08020000 的 bin，
 # B 槽必须用链接在 0x08080000 的 bin。两个槽的镜像**不能互烧**——
 # 向量表、字面池里全是绝对地址，烧错槽一定跑飞。脚本会读 bin 的复位向量做兜底校验。
+#
+# boot 包同理：副本 A 的 bin 链接在 0x08004080、副本 B 在 0x08010080，
+# 收包时 boot 会验"Reset 落在目标副本自己区间内"，拿错副本的包当场被拒。
 #
 # 签名密钥不在本脚本里：mkupdate.py 直接从 boot\fml\fml_sign_key.h 取，
 # 所以"固件密钥"和"打包密钥"永远是同一份，不会出现验签全灭。
@@ -36,11 +40,16 @@ $SlotInfo = @{
 $Info = $SlotInfo[$Slot]
 
 if ($Target -eq 'boot') {
-    if (-not $Bin) {
-        $Bin = Join-Path $BootRoot 'build\boot.bin'
-        if (-not (Test-Path $Bin)) { throw "默认输入不存在：$Bin（先跑 .\scripts\build.ps1）" }
+    # boot 副本：A 48 KB（S1-S3），B 64 KB（S4）。包名带副本字母，防止拿错。
+    $BootCopy = @{
+        a = @{ Base = 0x08004000; Size = 0xC000; Bin = 'boot-a.bin'; Out = 'boot_update_a.bin' }
+        b = @{ Base = 0x08010000; Size = 0x10000; Bin = 'boot-b.bin'; Out = 'boot_update_b.bin' }
     }
-    $Info = @{ Base = 0x08000000; Size = 0x10000; Bin = 'boot.bin'; Out = 'boot_update.bin' }
+    $Info = $BootCopy[$Slot]
+    if (-not $Bin) {
+        $Bin = Join-Path $BootRoot "build\$($Info.Bin)"
+        if (-not (Test-Path $Bin)) { throw "默认输入不存在：$Bin（先跑 .\scripts\build.ps1 -Slot $Slot）" }
+    }
 }
 
 if (-not $Bin) {
@@ -59,15 +68,9 @@ try {
 } finally { $fs.Dispose() }
 $sp    = [BitConverter]::ToUInt32($head, 0)
 $reset = [BitConverter]::ToUInt32($head, 4)
-if ($Target -eq 'boot') {
-    $lo = 0x08000000
-    $hi = 0x08010000            # boot 运行区 S0-S3（64 KB）
-    $what = 'boot 运行区'
-} else {
-    $lo = $Info.Base + 0x80
-    $hi = $Info.Base + $Info.Size
-    $what = "槽 $Slot"
-}
+$lo = $Info.Base + 0x80
+$hi = $Info.Base + $Info.Size
+$what = if ($Target -eq 'boot') { "boot 副本 $Slot" } else { "槽 $Slot" }
 if ($reset -lt $lo -or $reset -ge $hi) {
     throw ("复位向量 0x{0:X8} 不在{1}（0x{2:X8}–0x{3:X8}）内，疑似打错目标的镜像" -f $reset, $what, $lo, $hi)
 }
@@ -88,8 +91,10 @@ if ($LASTEXITCODE -ne 0) { throw '打包结果自检失败' }
 
 $CardName = if ($Target -eq 'boot') { 'BOOT.BIN' } else { 'RUNTIME.BIN' }
 if ($Target -eq 'boot') {
-    Write-Host "[pack] 输出 $Out ；串口升级: .\scripts\ota-send.ps1 -Port COMx -Target boot" -ForegroundColor Green
-    Write-Host "[pack] 卡上文件名: $CardName（拷到 FAT32 卡根目录，板上敲 sdupdate boot）" -ForegroundColor Green
+    Write-Host "[pack] 输出 $Out（副本 $Slot）" -ForegroundColor Green
+    Write-Host "[pack] 串口升级: .\scripts\ota-send.ps1 -Port COM5 -Target boot（写非活动副本）" -ForegroundColor Green
+    Write-Host ("[pack] 卡上升级: 改名 {0} 拷到 FAT32 卡根目录，板上敲 sdupdate boot" -f $CardName) -ForegroundColor Green
+    Write-Host "[pack]   板上会自动按包内 Reset 选副本；若它正好是当前运行的副本会被拒绝，那就换另一份（boot_update_a.bin / boot_update_b.bin）" -ForegroundColor DarkGray
 } else {
     Write-Host "[pack] 输出 $Out ；写入槽 $Slot : .\scripts\flash.ps1 -Mode $Slot" -ForegroundColor Green
     Write-Host "[pack] 卡上文件名: $CardName（拷到 FAT32 卡根目录，板上敲 sdupdate $Slot）" -ForegroundColor Green

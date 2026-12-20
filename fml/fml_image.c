@@ -156,3 +156,18 @@ const fml_slot_t *fml_slot_get(uint8_t slot)
     }
     return &s_slots[slot];
 }
+
+/* boot 副本表：和槽表同理，地址只写一遍。跳板里那份是独立抄写的（跳板不能依赖 boot 代码），
+ * 两边的数字由 tools/check_parity.py 的一致性断言锁住。 */
+static const fml_boot_copy_t s_boot_copies[FML_BOOT_COUNT] = {
+    { FML_BOOT_A_BASE, FML_BOOT_A_SIZE, FML_BOOT_A_SECTOR_FIRST, FML_BOOT_A_SECTOR_LAST, "A" },
+    { FML_BOOT_B_BASE, FML_BOOT_B_SIZE, FML_BOOT_B_SECTOR_FIRST, FML_BOOT_B_SECTOR_LAST, "B" },
+};
+
+const fml_boot_copy_t *fml_boot_copy_get(uint8_t slot)
+{
+    if (slot >= FML_BOOT_COUNT) {
+        return 0;
+    }
+    return &s_boot_copies[slot];
+}

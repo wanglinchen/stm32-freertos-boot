@@ -3,9 +3,9 @@
 | 项 | 内容 |
 | --- | --- |
 | 更新日期 | 2026-12-20 |
-| 对应当前实现 | boot v1.11，`boot.bin 28920 B`（运行区 64 KB 的 44.1%，余约 36 KB），日志 USART1 / 升级口 USART3；v1.9 把 boot 区扩到 64 KB 运行 + 64 KB 暂存（A 槽相应调为 384 KB），v1.11 修 SD 末块短读、卡上包名改 `RUNTIME.BIN`/`BOOT.BIN` |
+| 对应当前实现 | boot v1.12（代码已落地，**未上板**）：跳板 S0 16 KB + boot A 48 KB（S1-S3）+ boot B 64 KB（S4），`boot-a.bin`/`boot-b.bin` 各 29156 B（副本 A 的 59.5%）；日志 USART1 / 升级口 USART3 |
 | 用途 | 回答“还差什么、为什么差、下一步做什么”，避免每次重新盘点 |
-| 设计文档 | `docs/design/boot-recovery.md`——跳板 + boot 双副本，消除 boot 升级掉电窗口（未实施） |
+| 设计文档 | `docs/design/boot-recovery.md`——跳板 + boot 双副本，代码与脚本已落地（v1.12），静态验证全绿 |
 
 ## 1. 已经具备
 
@@ -16,7 +16,7 @@
 | RGB 三色灯 + 有源蜂鸣器 | `bsl/bsl_led.c`、`bsl/bsl_buzzer.c` | PH10/11/12 低电平亮；PI11 高电平响 |
 | 镜像校验（magic/版本/长度/MSP/Thumb/Reset 范围/CRC32/**验签**） | `fml/fml_image.c` | `fml_image_strerror()` 统一给失败原因；`check_vec` 支持 boot 包 |
 | **A/B 双槽分区与槽表** | `fml/fml_image.h` | A=384 KB（S5-7）、B=512 KB（S8-11） |
-| **boot 运行区 64 KB（S0-S3）+ 暂存区 64 KB（S4）** | `project/stm32f429_boot.ld`、`fml/fml_image.h` | S0-S3 运行、S4 暂存，首尾相接由 parity 脚本守 |
+| **跳板 S0 16 KB + boot 双副本（A 48 KB S1-3 / B 64 KB S4）** | `project/stm32f429_boot.ld`、`_b.ld`、`fml/fml_image.h`、`fml/fml_bootslot.c` | 五段首尾相接、ld 与宏一致由 `check_parity.py` 守 |
 | **选槽 / btry 回滚 / 两槽皆坏进恢复模式** | `apl/boot_main.c` | `btry ≥ 3` 换槽；另一槽也坏则清零原地重试 |
 | **EEPROM 元数据双副本（CRC16 + seq）** | `bsl/bsl_eeprom.c`、`fml/fml_meta.c` | AT24C02 @ I2C1；只覆盖较旧副本，写完回读 |
 | **串口 YMODEM-1K 接收（传整包，直接写目标区）** | `fml/fml_ota.c` | 擦→收→原样写→整体校验（含验签），不再自己造头 |
@@ -24,7 +24,7 @@
 | **runtime 侧“启动成功”清 btry** | `runtime/bsl/bsl_ota.c` | `osl_init()` 之后清零，回滚判据的另一半 |
 | 跳转清理（NVIC/SysTick/VTOR/MSP） | `fml/fml_jump.c` | 不碰 IWDG（正常运行归 app；故障驻留环例外，v1.10） |
 | 复位源识别 + boot 区保护自检 | `bsl/bsl_reset.c`、`bsl/bsl_flash.c` | `reset cause:` / `warn:` 两行日志 |
-| boot 区写保护管理（三档） | `scripts/protect.ps1` | `enable` 保护 S0-S4 / `run` 只保护 S0-S3 / `stage` 只锁 S4 / `disable`；带 RDP 前置检查 |
+| boot 区写保护管理（三档） | `scripts/protect.ps1` | `enable` 保护 S0-S4 / `jumper` 只锁跳板 S0（量产推荐）/ `disable`；带 RDP 前置检查 |
 | 镜像版本可见（两槽 + 尝试次数 + 签名状态） | `apl/boot_main.c` | `slot A: v.. build=.. size=.. crc=.. sig=ok` |
 | 打包/烧录脚本 | `tools/mkupdate.py`、`scripts/*.ps1` | pack `-Slot a\|b` / `-Target app\|boot`，都校验复位向量所属区域 |
 | **PVD 欠压闸门（2.7 V）** | `bsl/bsl_pvd.c`、`bsl/bsl_flash.c` | 擦除前 + 写每 256 B 复查；不足返回 -3，OTA 报 `abort: VDD below PVD threshold` |
@@ -33,7 +33,7 @@
 | **布局一致性检查** | `tools/check_parity.py` | 比对两侧宏、区域重叠、分区首尾相接、镜像头与打包脚本对齐 |
 | **防降级下限（floor）** | `fml/fml_floor.c`、`apl/boot_cli.c` | EEPROM 0xC0；只人工提升，拒绝超过两槽最高有效版本 |
 | **镜像签名（HMAC-SHA256）** | `fml/fml_sha256.c`、`fml/fml_sign.c`、`fml/fml_sign_key.h` | hdr v2；签名覆盖头+payload；未签名镜像默认拒绝 |
-| **boot 自身 OTA** | `fml/fml_bootota.c`、`.ramfunc` 段 | pending 记录 @0xD0；启动闸门 → RAM 拷贝器搬 S4 → S0-S3。**掉电窗口见 `docs/design/boot-recovery.md`** |
+| **boot 自身 OTA** | `fml/fml_bootota.c`、`fml/fml_bootslot.c` | 写非活动副本 + `fml_bootslot_switch()`，**无搬运步骤**；槽记录 @0x10/0x90。掉电窗口已消除（v1.12） |
 | **升级口可切 USART3** | `bsl/bsl_board.h`、`scripts/build.ps1 -Uart 3` | 单点开关 `BSL_LOG_UART`，日志与升级口永远同路 |
 | **SD 卡升级通道（SDIO 1 位）** | `bsl/bsl_sd.c`、`fml/fml_sdupdate.c`、`fml/fml_fat32.c` | 文件优先（FAT32 根目录 `RUNTIME.BIN`/`BOOT.BIN`），回落 LBA 1024 裸块；`sd` / `sdupdate a\|b\|boot`；上电按住 KEY1 自动升级 |
 | **SDIO 的 PLL48（不改 SYSCLK）** | `bsl/bsl_board.c` 的 `bsl_board_pll48_init()` | 只开 PLL、SW 仍指向 HSI，串口/超时/SysTick 一行不动 |
@@ -49,7 +49,7 @@
 | — | ~~USB 升级通道（CDC-ACM）~~ | **已实现（v1.8）**：`bsl/bsl_usb.c` 约 2.5 KB，`usbup a\|b\|boot` + 上电窗口 `R` 进 shell；CDC 复用 YMODEM 与同一套校验 | 台架已验证核初始化与失败收摊，**PC 侧枚举 + 整包传输待插线** | — |
 | P3 | 其它升级通道（CAN/网络） | 只剩串口 + SD + USB 三条路 | 现场若连 USB 都没有就只能拆机 | 网络升级应在 runtime 做（见下） |
 | P3 | **无线 OTA（runtime 侧下载 → 写另一槽 → 置 pending）** | boot 侧校验/回滚已齐，runtime 侧 `fml` 还只有 `.gitkeep` | 现场必须人到现场插卡或接线 | 需 WiFi 模组 AT 或 lwIP；写 Flash 的代码必须放 SRAM |
-| P2 | 消除 boot 自更新掉电窗口 | **已出设计（未实施）**：`docs/design/boot-recovery.md`——跳板 S0 16 KB + boot A 48 KB + boot B 64 KB，总量不变 | 现状擦 S0–S3 的窗口内掉电即砖，只能 SWD | 不需要 bank2、也不需要外部 Flash：把现有 128 KB（运行区+暂存区）重切即可；代价是跳板永久 WRP、boot 上限降到 48 KB、产物从 1 个变 3 个 |
+| P2 | ~~消除 boot 自更新掉电窗口~~ | **已实施（v1.12，未上板）**：跳板 S0 16 KB + boot A 48 KB + boot B 64 KB，总量不变；`flash.ps1 -Mode migrate` 一次性迁移 | 遗留风险只剩"跳板自身损坏"，S0 由 WRP `jumper` 档冻结 | 上板验证 T1–T7（见 `docs/design/boot-recovery.md` §10） |
 | P3 | 升级包压缩 / 差分升级 | 无 | 大包传输慢 | 需先在 runtime 侧定分区余量 |
 
 ## 3. 验证债（代码写了但没上板）
@@ -57,19 +57,19 @@
 | 项 | 需要什么 |
 | --- | --- |
 | REQ-LED-001 全部 AC（AC-1～AC-11） | 板子上电 + 串口，按 RESET 手测灯语与蜂鸣 |
-| REQ-SAFE-001 AC-1～AC-10 | 探针 + 板子；`protect.ps1` 的 enable/run/disable 会改选项字节，需人工确认后执行 |
+| REQ-SAFE-001 AC-1～AC-10 | 探针 + 板子；`protect.ps1` 的 enable/jumper/disable 会改选项字节，需人工确认后执行 |
 | A/B 选槽与回滚 | 两槽各烧一版 → 人为让新镜像不跑 → 观察 `attempt n/3` 与 `rollback:` |
 | YMODEM 传输（整包协议） | `ota-send.ps1` 实测；重点看末块截断、EOT 握手、断点重发 |
-| EEPROM 四块区域读写 | 读回 `meta:` / `floor:` / pending 日志确认；逻辑分析仪看 PB6/PB7 |
+| EEPROM 五块区域读写 | 读回 `meta:` / `floor:` / `bootslot:` 日志确认；逻辑分析仪看 PB6/PB7 |
 | PVD 闸门 | 可调电源从 3.3 V 缓慢降到 2.6 V，确认擦写中止、串口打印 `VDD below PVD threshold` |
 | panic 记录 | 烧一版启动即异常的测试镜像，重启后看 `last panic:` 与 `count=` 递增 |
 | 恢复模式命令行 | 两槽都擦空 → 上电看 `boot> `，逐个执行 `info`/`floor`/`slot b`/`bootinfo`/`reboot` |
 | **防降级 floor** | 两槽 v2/v3 → `floor 3` 后复位，v2 槽应打印 `below floor v3, rejected`；再 `floor 0` 恢复 |
 | **验签拒绝路径** | 用 `mkupdate.py --unsigned` 打一个包 → 板上应收 `unsigned image (-8)`；改一个字节 → `signature mismatch (-9)` |
-| **boot 自更新** | `pack.ps1 -Target boot` → `ota-send.ps1 -Target boot` → 复位后跑 RAM 拷贝器，`nm`/日志确认落在 `0x200xxxxx`；再测"擦到一半拔电"（会变砖，需 SWD 恢复，仅做一次） |
+| **boot 自更新** | `pack.ps1 -Target boot -Slot b` → `ota-send.ps1 -Target boot -Slot b` → 复位后跳板直接跳进副本 B（无搬运）；再测"写副本到一半拔电"（活动副本不受影响，重启仍能起） |
 | **USART3 变体** | `build.ps1 -Uart 3` 构建后接 PC10/PC11，确认日志与升级都能走通（SD 卡 1 位模式不占这两根脚，可同时用） |
 | **SD 卡认卡与读块（v1.6/v1.7）** | 插一张 FAT32 卡 → 恢复模式 `sd`，确认 `card : sdhc/sdxc blocks=..` 且 `source : file RUNTIME.BIN ..`；拔卡应报 `absent` |
-| **SD 卡升级（v1.7 文件模式）** | 把 `update.bin` 改名 `RUNTIME.BIN` 拷进 FAT32 卡根目录 → `sdupdate b` → 观察 `from RUNTIME.BIN`、`[sd] ` 进度、`done, rebooting into slot B`；再测坏包（改一个字节）应停在 `crc/signature mismatch` 且不动 Flash；再把 `BOOT.BIN` 敲成 `sdupdate a`，应在擦除前报 `outside target` |
+| **SD 卡升级（v1.7 文件模式）** | 把 `update.bin` 改名 `RUNTIME.BIN` 拷进 FAT32 卡根目录 → `sdupdate b` → 观察 `from RUNTIME.BIN`、`[sd] ` 进度、`done, rebooting into slot B`；再测坏包（改一个字节）应停在 `crc/signature mismatch` 且不动 Flash；再把 `BOOT.BIN` 敲成 `sdupdate a`，应在擦除前报 `outside target`；`sdupdate boot` 拿当前运行副本的包应报 `package targets the running copy` |
 | **KEY1 自动升级（v1.6）** | 插好卡、按住 KEY1 上电 → 应打印 `KEY1 held: sd card upgrade` 并写非生效槽；不按键上电**不应**触发 |
 | **SD 卡 + USART3 共存** | `-Uart 3` 变体插卡跑一次 `sdupdate`，确认日志不断流（1 位模式只占 D0） |
 | **USB 枚举（v1.8）** | 把 J83 插到 PC → 上电 400 ms 内发 `R` → `usbup a`，设备管理器应出现 `0483:5740` 的 COM 口（`usbser.sys` 自带驱动） |
@@ -78,18 +78,22 @@
 
 **当前阻塞**：本机 OpenOCD 报 `unable to find a matching CMSIS-DAP device`，FireDAP-Pro 未连接或目标板未上电，所有上板项都停在“代码就绪、未验证”。
 已完成的静态实证：两路 UART 变体 0 error 0 warning、两个包 `--dump` 自检通过、`check_parity.py` 通过、`verify_sha.py` 对拍通过。
-**SD 卡通道额外缺口**：新 boot（26076 B，含 FAT32）已上板跑通启动链，但 `bsl_sd` 的认卡 + 文件升级还没插卡跑过一次——
+**SD 卡通道额外缺口**：新 boot 已上板跑通启动链，但 `bsl_sd` 的认卡 + 文件升级还没插卡跑过一次——
 一旦认卡失败，先看 `sd` 命令报什么（`absent` = 根本没应答，`source : raw block` = 卡不是 FAT32 或没找到 `RUNTIME.BIN`，`bad package header` = 找到包但头部非法）。
+
+**v1.12 专项（未上板）**：迁移 `flash.ps1 -Mode migrate`、跳板六场景、boot 双副本掉电注入 T3、`bootinfo`、拿错副本的包 T7，
+逐条见 `docs/design/boot-recovery.md` §10。
 
 ## 4. 建议顺序
 
-1. 接板上电 → `protect.ps1`（只读）确认 `RDP=0xAA`、`nWRP[3:0]` → 手测 REQ-LED-001 与 REQ-SAFE-001；
-2. 全片擦除、`flash.ps1 -Mode all`（boot + B 槽镜像）→ 确认 `pvd:`、`meta:`、`floor:` 与 `slot A/B:` 日志；
-3. 烧一次启动即异常的测试镜像，验证 `last panic:` → `count` 递增 → `rollback:`；
-4. 用 `ota-send.ps1` 走一遍 app 升级（整包 + 验签），再测“传输中拔线”后的恢复；
-5. 插卡跑 `sd` → `sdupdate b`（卡上放一个改过版本的包），确认 SD 通道与串口通道结论一致；
-6. 测防降级：`floor N` 提升 → 旧槽被拒 → `floor 0` 回退；**再拿卡上旧版本包试一次**，应在读包头后就被拒；
-7. 测验签拒绝：`--unsigned` 包与篡改包各一次（串口、SD 各一遍，两条通道共用校验，结论必须一致）；
-8. 两槽都擦空，验证恢复模式命令行；再上可调电源测 PVD 中止；
-9. **最后**再动 boot 自更新（有变砖窗口）：`protect.ps1 -Action run` → `pack/pack -Target boot` → `ota-send -Target boot` → 复位观察搬运；
+1. 接板上电 → `protect.ps1 -Action query` 确认 `RDP=0xAA`、`nWRP[4:0]` → 手测 REQ-LED-001 与 REQ-SAFE-001；
+2. **先做一次性迁移** `flash.ps1 -Mode migrate`（v1.11 → v1.12，不动 app 槽）→ 确认跳板 banner、`bootinfo` 能读出副本 A；
+3. 再 `flash.ps1 -Mode all`（跳板 + 副本 A + B 槽镜像）→ 确认 `pvd:`、`meta:`、`floor:` 与 `slot A/B:` 日志；
+4. 烧一次启动即异常的测试镜像，验证 `last panic:` → `count` 递增 → `rollback:`；
+5. 用 `ota-send.ps1` 走一遍 app 升级（整包 + 验签），再测“传输中拔线”后的恢复；
+6. 插卡跑 `sd` → `sdupdate b`（卡上放一个改过版本的包），确认 SD 通道与串口通道结论一致；
+7. 测防降级：`floor N` 提升 → 旧槽被拒 → `floor 0` 回退；**再拿卡上旧版本包试一次**，应在读包头后就被拒；
+8. 测验签拒绝：`--unsigned` 包与篡改包各一次（串口、SD 各一遍，两条通道共用校验，结论必须一致）；
+9. 两槽都擦空，验证恢复模式命令行；再上可调电源测 PVD 中止；
+10. **boot 自更新现在可放心测**（掉电窗口已消除）：`protect.ps1 -Action jumper` → `pack.ps1 -Target boot -Slot b` → `ota-send -Target boot -Slot b` → 复位应直接进副本 B；再在写入过程中拔电，重启必须仍能起；
 10. 产品化阶段再评估 RDP（脚本 `provision.ps1` 已就绪）与非对称签名；需要无线时按 §2 的顺序加。

@@ -1,13 +1,27 @@
 # boot 掉电自恢复设计：跳板 + boot 双副本
 
-> 状态：**设计已定稿，跳板决策逻辑已用原型在真机验证，分区与接线尚未实施**。
-> 当前固件（v1.11）仍是"64 KB 运行区 + 64 KB 暂存区"结构，
-> 升级途中掉电只能 SWD 恢复（见 `bootloader.md` §7 与 `fml_bootota.h` 头注释）。
-> 本文给出把 boot 自身升级也做成"掉电自动恢复"的完整改法，**不增加 Flash 占用**。
+> 状态：**代码与脚本已落地（v1.12），静态全绿，尚未上板；一次性迁移等用户在场**。
+> v1.11 的"64 KB 运行区 + 64 KB 暂存区"结构已从代码里删除，
+> 升级途中掉电只能 SWD 恢复的那个窗口也随之消失（见 `bootloader.md` §7）。
 >
-> 原型在 `boot/jumper/`：链在 `0x20000000`，由 OpenOCD 直接灌进 RAM 跑，
-> 全程不写 `0x08000000` 起的运行区。六个决策场景已在板上跑通（见 §4.4），
-> 代码体积也已实测（2743 B / 4 KB 预算）。
+> 已完成：
+> - `boot/jumper/`：跳板（链在 `0x08000000`，16 KB），六个决策场景真机跑通（§4.4），
+>   正式形态 2743 B / 4 KB 预算。
+> - boot 侧代码：`fml_image.h` 新分区宏、`fml_bootslot.c` 记录、`fml_bootota.c` 重写
+>   （删 `copy_ram` / `boot_guard` / pending）、`fml_sdupdate.c`、`bsl_flash.c`、`boot_cli.c`、
+>   `boot_main.c`。
+> - boot 变**两份镜像**：同一源码按 `0x08004080` / `0x08010080` 各链一遍
+>   （`stm32f429_boot.ld` / `stm32f429_boot_b.ld`），产 `boot-a.bin` 29156 B、`boot-b.bin` 29156 B。
+>   这是本方案里唯一在原型阶段没暴露出来的必要改动：副本在原位执行，
+>   向量表与字面池全是绝对地址，一份 bin 装不进两个副本。
+> - 脚本：`build.ps1 -Slot a|b`、`pack.ps1 -Target boot -Slot a|b`、
+>   `flash.ps1 -Mode migrate|jumper|boota|bootb`（`-Mode boot` 已拒绝）、
+>   `protect.ps1 -Action jumper`、`check_parity.py` 加 ld ORIGIN/LENGTH 断言。
+> - 包在卡上仍只叫一个 `BOOT.BIN`：`sdupdate boot` 先读包头，
+>   按包内 Reset 落在哪个副本决定写哪一份；**落在当前正在运行的那份会被拒绝**
+>   （`FML_SD_ERR_ACTIVE`），提示换另一份包。这解决"用户不知道该拷 A 还是 B"的问题。
+>
+> 未完成：真机迁移（§8）、八点掉电注入（§10 T3）、`bootloader-features.xlsx` 回写。
 
 ## 1. 为什么现在做不到
 
@@ -54,7 +68,8 @@
 - 跳板必须**独占整个 S0**。不能"跳板占 4 KB、boot A 从 `0x08001000` 起"——
   F4 的擦除单位是整扇区，擦 boot A 会把跳板一起擦掉。
 - `jumper_base+16K == boot_a_base`、`boot_a_base+48K == boot_b_base`、`boot_b_base+64K == slot_a_base`，首尾相接无空洞。
-- boot A 只有 48 KB，是新的硬上限。当前 boot.bin 28920 B，余 19 KB；构建时断言 `size(boot.bin) ≤ 48 KB`。
+- boot A 只有 48 KB，是新的硬上限。当前 boot-a.bin 29156 B（28.5 KB），余 19.9 KB；
+  构建时断言 `size(boot-a.bin) ≤ 48K−128`。
 
 boot 副本和 runtime A/B 一样是**带 128 B 头的包**（`mkupdate.py` 格式不变），
 头部 128 B 存在副本基址，payload 从基址 +0x80 开始，所以镜像的链接地址是
@@ -224,66 +239,86 @@ u16 rsvd
 
 旧 boot 不认识新布局，因此这不是 OTA，是一次 SWD 重刷。顺序刻意设计成"每一步之后板子都能启动"：
 
+**一条命令**：`.\scripts\flash.ps1 -Mode migrate`（先烧副本 A、verify，再烧跳板、verify，不碰 app 槽、
+不 mass_erase；写副本 A 期间 `0x08000000` 还是旧 boot，掉电只是白写，可重来）。
+
+手工等价步骤，以及与旧文的差异：
+
 1. 备份 EEPROM：SWD 读 `0x50` 的 256 B，存档到 `out\tmp\`。
-2. 全片擦除。
-3. 烧 `runtime-a` 到 `0x08020000`（先放一份能跑的 app，后面 boot 起来有东西可跳）。
-4. 烧 **boot A** 到 `0x08004000`。此时 `0x08000000` 还是空的，板子起不来——正常。
-5. SWD 直接读回 `0x08004000` 校验（`mdw` 比头 + 自算 CRC），确认副本 A 是好的。
+2. **不要 mass_erase**：app 槽里有能跑的 runtime 就别清，否则第 4 步之前板子是黑的。
+   （要干净重来才 `-Action disable` + `-Mode all`，那条路会连 app 一起清掉。）
+3. 确认 app 槽可用；不可用就先 `-Mode b` 烧一份 `update-b.bin`。
+4. 烧 **boot A** 到 `0x08004000`（整包含 128 B 头，即 `boot_update_a.bin`）。
+5. SWD 读回 `0x08004000` 校验（`mdw` 比头 + 自算 CRC），确认副本 A 是好的。
 6. 烧 **跳板** 到 `0x08000000`。跳板落地的瞬间板子就能启动，且必然选 A。
 7. 烧 **boot B** 到 `0x08010000`（可选；不烧则跳板一直用 A，功能正常）。
-8. 清 EEPROM（记录格式变了，旧记录会被 CRC 挡掉，但显式清掉更干净）。
-9. 复位，确认：跳板打印 `pick A v13`，boot banner 出现，`info` 里能看到 bootstrap 槽。
+8. 清 EEPROM 的 boot 槽记录（`bootclear`）。旧记录格式不同，会被 magic/CRC 挡掉，
+   跳板走"记录无效→按版本号选"分支，也能启动，但显式清掉更干净。
+9. 复位，确认：跳板打印 `pick A`，boot banner 出现，`bootinfo` 显示 `active: A (no record...)`。
 
 第 6 步是唯一"烧完就不可回头"的动作，之前必须完成第 5 步的读回校验。
-S0 的 WRP 在第 6 步之后单独使能（先跑通再锁，避免"锁了才发现跳板有问题"）。
+S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先跑通再锁，
+避免"锁了才发现跳板有问题"）。
+
+**回退到 v1.11**：`-Action disable` 后用 v1.11 的 `flash.ps1 -Mode all`（旧脚本在 git 历史里），
+或直接 SWD 烧旧 `boot.bin` 到 `0x08000000` + mass_erase。旧固件不认识新布局，反向也要重刷。
 
 ## 9. 改动清单
 
-| 文件 | 动作 |
-| --- | --- |
-| `boot/fml/fml_image.h` | 新增 `FML_JUMPER_BASE/SIZE`、`FML_BOOT_A_BASE/SIZE/SECTOR_*`、`FML_BOOT_B_*`；删 `FML_BOOT_STAGE_*` 与 `FML_BOOT_RUN_*` |
-| `boot/fml/fml_bootslot.h/.c` | 新增：boot 槽记录双副本，骨架抄 `fml_meta.c` |
-| `boot/jumper/`（新工程） | **已有原型**：`main.c` / `stm32f429_jumper_ram.ld`（RAM 原型）/ `stm32f429_jumper.ld`（ORIGIN `0x08000000`，LENGTH 16K）/ `build.ps1` / `proto.ps1`；接线时只需把 `JUMPER_PROTO` 置 0 |
-| `boot/fml/fml_bootota.c` | `receive` 目标改非活动副本；删 `boot_guard` 与 `copy_ram` |
-| `boot/project/stm32f429_boot.ld` | ORIGIN `0x08004080`（不是 `0x08004000`，前面 128 B 是副本头），LENGTH 48K−128 |
-| `boot/apl/`（CLI） | `bootinfo` 显示两份副本 + 记录；`bootup` 写非活动副本；`bootpend` 删除 |
-| `boot/scripts/pack.ps1` | `-Target boot` 出两份：`boot-a.bin`（卡上 `BOOT.BIN`）、`boot-b.bin`（`BOOT-B.BIN`） |
-| `boot/scripts/flash.ps1` | `-Mode jumper` / `boota` / `bootb`，跳板烧写二次确认 |
-| `boot/scripts/protect.ps1` | 新增 `-Action jumper`：只保护 S0 |
-| `boot/tools/check_parity.py` | 分区断言改三段首尾相接；EEPROM 断言改 boot 槽记录；新增"boot.bin ≤ 48 KB""jumper.bin ≤ 4 KB" |
-| `boot/docs/reqs/bootloader-features.xlsx` | 新增/改写相关条目 |
-| `docs/arch/01-partition-and-image.md` | 实施后按新分区表整篇更新（当前保持现状描述） |
+| 文件 | 动作 | 状态 |
+| --- | --- | --- |
+| `boot/fml/fml_image.h` | 新增 `FML_JUMPER_BASE/SIZE`、`FML_BOOT_A_BASE/SIZE/SECTOR_*`、`FML_BOOT_B_*`；删 `FML_BOOT_STAGE_*` 与 `FML_BOOT_RUN_*` | 已做 |
+| `boot/fml/fml_bootslot.h/.c` | 新增：boot 槽记录双副本，骨架抄 `fml_meta.c` | 已做 |
+| `boot/jumper/`（新工程） | `main.c` / `stm32f429_jumper_ram.ld`（RAM 原型）/ `stm32f429_jumper.ld`（ORIGIN `0x08000000`，LENGTH 16K）/ `build.ps1` / `proto.ps1` | 已做（接线时把 `JUMPER_PROTO` 置 0） |
+| `boot/fml/fml_bootota.c` | `receive` 目标改非活动副本；删 `boot_guard` 与 `copy_ram`、pending 三件套 | 已做 |
+| `boot/project/stm32f429_boot.ld` | ORIGIN `0x08004080`（不是 `0x08004000`，前面 128 B 是副本头），LENGTH 48K−128 | 已做 |
+| `boot/project/stm32f429_boot_b.ld` | **新增**：与 A 版只差 ORIGIN `0x08010080` / LENGTH 64K−128 | 已做 |
+| `boot/apl/`（CLI） | `bootinfo` 显示两份副本 + 记录；`bootup` 写非活动副本；`bootpend` 删除；`bootclear` 改为清 boot 槽记录 | 已做 |
+| `boot/apl/boot_main.c` | `boot_guard` 调用点改为 `fml_bootslot_clear_btry()` | 已做 |
+| `boot/bsl/bsl_flash.c` | 三个 `wrp_*` 合成 `bsl_flash_wrp_boot_region()`（S0-S4 全保护判定） | 已做 |
+| `boot/scripts/build.ps1` | `-Slot a\|b\|both`，按副本分别链接、分别限长，末尾对两份包做一致性检查 | 已做 |
+| `boot/scripts/pack.ps1` | `-Target boot -Slot a\|b` 出 `boot_update_a.bin` / `boot_update_b.bin` | 已做 |
+| `boot/scripts/flash.ps1` | `-Mode migrate\|jumper\|boota\|bootb`；`-Mode boot` 直接抛错（旧命令会错位 128 B） | 已做 |
+| `boot/scripts/protect.ps1` | `-Action jumper`：只保护 S0；顺手修掉旧的 OPTCR 计算缺陷（AND 会把 RDP 一起清零） | 已做 |
+| `boot/tools/mkupdate.py` | boot 包向量判定改"任一副本 payload 区间" | 已做 |
+| `boot/tools/check_parity.py` | 分区断言改五段首尾相接；EEPROM 断言改 boot 槽记录；新增 ld ORIGIN/LENGTH 与头文件的一致性断言 | 已做 |
+| `boot/docs/reqs/bootloader-features.xlsx` | 新增/改写相关条目 | **未做** |
+| `docs/arch/01-partition-and-image.md` | 按新分区表更新 | 待同步 |
 
-包格式（128 B 头）、`mkupdate.py`、签名方案全部不变——**这次只改布局，不改格式**。
+包格式（128 B 头）、`mkupdate.py` 的头结构、签名方案全部不变——**这次只改布局，不改格式**。
 
 ## 10. 验证
 
-静态（每次构建）：
+静态（已通过，每次构建自动跑）：
 
-- `python boot\tools\check_parity.py`：三段首尾相接、扇区与地址自洽、EEPROM 记录不重叠不越界。
-- 链接期：`boot-a.bin ≤ 48 KB`、`jumper.bin ≤ 4 KB`（`.text` 段超限直接失败，不靠人眼）。
+- `python boot\tools\check_parity.py`：五段首尾相接、扇区与地址自洽、EEPROM 记录不重叠不越界、
+  boot 槽记录 8 B 页对齐、**两个 .ld 的 ORIGIN/LENGTH 与 `fml_image.h` 一致**。
+- 链接期：`boot-a.bin ≤ 48 KB−128`、`boot-b.bin ≤ 64 KB−128`（超限由 `build.ps1` 判死）。
+- 产物核对：`boot-a.bin` 29156 B（Reset `0x0800928D`）、`boot-b.bin` 29156 B（Reset `0x0801528D`）；
+  `boot_update_a.bin` / `boot_update_b.bin` 各 29284 B，`mkupdate --dump` 验签通过。
 
 真机（八点掉电注入 T3，方法：OpenOCD 在目标函数打断点，用 `reset halt` 顺序逼近，或用
 继电器切电 + 计数重试；最省事的是在 `FLASH_SR.BSY` 期间由调试器强制 `reset`）：
 
 | 用例 | 期望 |
 | --- | --- |
-| T1 正常升级 A→B | 跳板打印 `pick B v14 btry=1`；boot 起来后 `info` 显示 boot 槽 = B、btry=0 |
+| T1 正常升级 A→B | 跳板打印 `pick B v14 btry=1`；boot 起来后 `bootinfo` 显示 active = B、btry = 0 |
 | T2 连续三次失败 | 烧一个上来就 HardFault 的副本，第三次复位后跳板打印 `fallback to A` |
-| T3 八点掉电 | 每点复位后都能启动到 banner，`info` 里 boot 槽与镜像版本自洽 |
+| T3 八点掉电 | 每点复位后都能启动到 banner，`bootinfo` 里 boots 槽与镜像版本自洽 |
 | T4 双副本失效 | 跳板停机、蓝灯 4 Hz、USART1 打印两份各自的失败原因；BOOT0 进 DFU 可救 |
-| T5 尺寸超限 | 故意加代码把 boot 顶过 48 KB，链接必须失败 |
+| T5 尺寸超限 | 故意加代码把 boot 顶过 48 KB，`build.ps1` 必须失败 |
 | T6 旧记录 | 烧入迁移前 EEPROM 内容，跳板按"记录无效"分支走版本选择，不崩 |
+| T7 拿错副本的包 | 跑在 A 上时 `sdupdate boot` 喂 A 的包 → `bad ... targets the running copy`，A 不动 |
 
 ## 11. 风险与取舍
 
 - **跳板冻结**：S0 开 WRP 后跳板不可改。跳板必须在"开 WRP 之前"用 T1–T4 全跑一遍；
   一旦量产，跳板 bug 只能 SWD 解除 WRP，而这个动作本身有把选项字节写坏的风险。
-- **boot 上限降到 48 KB**：当前 28.9 KB，余量 19 KB。boot 后续若要加功能（比如更大的
+- **boot 上限降到 48 KB**：当前 28.5 KB（29156 B），余量 19.9 KB。boot 后续若要加功能（比如更大的
   恢复模式、USB DFU），会先撞这个上限而不是 1 MB 总容量。
-- **产物从 1 个变 3 个**：`jumper.bin`、`boot-a.bin`、`boot-b.bin`。`pack.ps1` 与卡上命名要同步，
-  否则又是"卡上文件名认不到"那类问题。
-- **安全启动走不通**：跳板验签名会顶破 4 KB，扩 S0 又会让 boot A 小于 28.9 KB。1 MB 单 bank
+- **产物变多**：`jumper.bin` + `boot-a.bin` + `boot-b.bin`，再加两个包。卡上仍只放一个 `BOOT.BIN`：
+  写哪个副本由包内 Reset 决定，落在当前运行的副本会被拒——用户不用记"我现在是 A 还是 B"。
+- **安全启动走不通**：跳板验签名会顶破 4 KB，扩 S0 又会让 boot A 小于 28.5 KB。1 MB 单 bank
   上这个需求解不掉，要解决得换 2 MB 双 bank 器件（`STM32F429IIT6`，同 LQFP176）。
 - **收益**：boot 升级与 runtime 升级从此同一套语义——都靠"双副本 + 记录 + 计数回退"，
   boot 区不再有"擦自己"这个特殊路径，`fml_bootota.c` 净删约 190 行。

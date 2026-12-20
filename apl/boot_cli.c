@@ -35,6 +35,7 @@
 #include "bsl_uart.h"
 #include "bsl_usb.h"
 #include "fml_bootota.h"
+#include "fml_bootslot.h"
 #include "fml_floor.h"
 #include "fml_image.h"
 #include "fml_meta.h"
@@ -275,37 +276,53 @@ static void cmd_sig(void)
         print_sig_result(slot->name, slot->base, slot->size,
                          slot->base + FML_IMG_HDR_SIZE, slot->base + slot->size);
     }
-    print_sig_result("stage", FML_BOOT_STAGE_BASE, FML_BOOT_STAGE_SIZE,
-                     FML_BOOT_BASE, FML_BOOT_BASE + FML_BOOT_RUN_SIZE);
+    /* boot 副本原地执行：Reset 必须落在自己区间内，不能拿另一份的地址当范围 */
+    for (uint8_t c = 0U; c < FML_BOOT_COUNT; c++) {
+        const fml_boot_copy_t *cp = fml_boot_copy_get(c);
+        print_sig_result(cp->name, cp->base, cp->size,
+                         cp->base + FML_IMG_HDR_SIZE, cp->base + cp->size);
+    }
 }
 
 static void cmd_bootinfo(void)
 {
-    fml_image_info_t img;
-    uint16_t pend = 0U;
-    const int src = fml_bootota_stage_check(&img);
+    fml_bootslot_t rec;
+    const int rec_rc = fml_bootslot_load(&rec);
 
-    bsl_uart_puts("  stage   : ");
-    if (src != 0) {
-        bsl_uart_puts(fml_image_strerror(src));
-        bsl_uart_puts("\r\n");
+    bsl_uart_puts("  active  : ");
+    if (rec_rc == 0) {
+        const fml_boot_copy_t *cp = fml_boot_copy_get(rec.slot);
+        bsl_uart_puts(cp->name);
+        bsl_uart_puts(" (from record, btry=");
+        bsl_uart_putu(rec.btry);
+        bsl_uart_puts(" seq=");
+        bsl_uart_putu(rec.seq);
+        bsl_uart_puts(")\r\n");
     } else {
-        bsl_uart_puts("ok v");
-        bsl_uart_putu(img.img_ver);
-        bsl_uart_puts(" payload=");
-        bsl_uart_putu(img.size);
-        bsl_uart_puts(" crc=");
-        bsl_uart_puthex(img.crc32);
-        bsl_uart_puts("\r\n");
+        bsl_uart_puts("A (no record, jumper falls back to version)\r\n");
     }
 
-    bsl_uart_puts("  pending : ");
-    if (fml_bootota_pending(&pend) == 0) {
-        bsl_uart_puts("v");
-        bsl_uart_putu(pend);
-        bsl_uart_puts(" (applied on next boot)\r\n");
-    } else {
-        bsl_uart_puts("none\r\n");
+    for (uint8_t c = 0U; c < FML_BOOT_COUNT; c++) {
+        const fml_boot_copy_t *cp = fml_boot_copy_get(c);
+        fml_image_info_t img;
+        const int rc = fml_bootota_copy_check(c, &img);
+
+        bsl_uart_puts("  copy ");
+        bsl_uart_puts(cp->name);
+        bsl_uart_puts("  : ");
+        if (rc != 0) {
+            bsl_uart_puts(fml_image_strerror(rc));
+            bsl_uart_puts("\r\n");
+        } else {
+            bsl_uart_puts("ok v");
+            bsl_uart_putu(img.img_ver);
+            bsl_uart_puts(" payload=");
+            bsl_uart_putu(img.size);
+            bsl_uart_puts(" crc=");
+            bsl_uart_puthex(img.crc32);
+            bsl_uart_puts((img.signed_ok != 0U) ? " sig=ok" : " sig=MISSING");
+            bsl_uart_puts("\r\n");
+        }
     }
 }
 
@@ -453,12 +470,11 @@ static void cmd_help(void)
     bsl_uart_puts("  panic     show last panic record\r\n");
     bsl_uart_puts("  pclear    clear panic record\r\n");
     bsl_uart_puts("  floor [n] show anti-rollback floor, or raise it to n (0 = clear)\r\n");
-    bsl_uart_puts("  sig       show crc/signature verdict of slot A/B and boot stage\r\n");
+    bsl_uart_puts("  sig       show crc/signature verdict of slot A/B and boot copy A/B\r\n");
     bsl_uart_puts("  upgrade   receive app package by ymodem (same as 'Y')\r\n");
-    bsl_uart_puts("  bootup    receive boot package into stage, apply on next boot\r\n");
-    bsl_uart_puts("  bootinfo  show boot stage package and pending record\r\n");
-    bsl_uart_puts("  bootclear drop pending boot upgrade\r\n");
-    bsl_uart_puts("  bootpend  stage package -> pending -> reboot (apply it)\r\n");
+    bsl_uart_puts("  bootup    receive boot package into inactive copy, apply on reboot\r\n");
+    bsl_uart_puts("  bootinfo  show boot copy record and both copies' status\r\n");
+    bsl_uart_puts("  bootclear clear boot copy record (jumper falls back to version)\r\n");
     bsl_uart_puts("  sd        show sd card status and package block\r\n");
     bsl_uart_puts("  sdupdate a|b|boot   flash package from sd card (file or raw block)\r\n");
     bsl_uart_puts("  usb       show usb device state (does not start it)\r\n");
@@ -516,33 +532,14 @@ int boot_cli_feed(int c)
                 bsl_uart_puts("  upgrade: entering ymodem\r\n");
                 return BOOT_CLI_ACT_UPGRADE;
             } else if (str_eq(s_line, "bootup")) {
-                bsl_uart_puts("  bootup: receiving boot package into stage\r\n");
+                bsl_uart_puts("  bootup: receiving boot package into inactive copy\r\n");
                 return BOOT_CLI_ACT_BOOTUP;
             } else if (str_eq(s_line, "bootinfo")) {
                 cmd_bootinfo();
             } else if (str_eq(s_line, "bootclear")) {
-                bsl_uart_puts((fml_bootota_clear_pending() == 0)
-                                  ? "  bootclear: pending dropped\r\n"
+                bsl_uart_puts((fml_bootslot_clear() == 0)
+                                  ? "  bootclear: record cleared, jumper falls back to version\r\n"
                                   : "  bootclear: write failed\r\n");
-            } else if (str_eq(s_line, "bootpend")) {
-                /* 暂存区已经有一份（被 SWD/SD/串口写进去的）合法 boot 包时，
-                 * 直接把"待应用"记录置上再复位，让启动闸门去搬运。
-                 * 存在的理由：串口 YMODEM 的接收态只有几百毫秒的握手窗口，
-                 * 上位机来不及接力时，可以直接把包烧进 S4 用这条命令收尾。 */
-                fml_image_info_t bi;
-                if (fml_bootota_stage_check(&bi) == 0) {
-                    bsl_uart_puts("  bootpend: stage v");
-                    bsl_uart_putu(bi.img_ver);
-                    bsl_uart_puts(" ok, pending set, rebooting\r\n");
-                    if (fml_bootota_set_pending(bi.img_ver) == 0) {
-                        boot_cli_prompt();
-                        bsl_time_delay_ms(50U);
-                        bsl_reset_system();
-                    }
-                    bsl_uart_puts("  bootpend: pending write failed\r\n");
-                } else {
-                    bsl_uart_puts("  bootpend: stage package invalid\r\n");
-                }
             } else if (cmd_split(s_line, "floor", &carg)) {
                 cmd_floor(carg);
             } else if (str_eq(s_line, "sig")) {

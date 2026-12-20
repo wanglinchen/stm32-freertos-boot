@@ -1,27 +1,29 @@
-﻿# 用 OpenOCD + CMSIS-DAP 烧录 bootloader / 升级包
+﻿# 用 OpenOCD + CMSIS-DAP 烧录跳板 / boot 副本 / app 升级包
 #
-#   .\scripts\flash.ps1 -Mode all      # 全片擦除 -> 烧 boot -> 烧升级包到 B 槽 -> 复位运行
-#   .\scripts\flash.ps1 -Mode boot     # 只烧 bootloader
-#   .\scripts\flash.ps1 -Mode a        # 只把升级包写到 A 槽（0x08020000），不擦 boot
-#   .\scripts\flash.ps1 -Mode b        # 只把升级包写到 B 槽（0x08080000）
-#   .\scripts\flash.ps1 -Mode all -DryRun   # 只打印将要执行的 OpenOCD 命令
-#   .\scripts\flash.ps1 -Mode boot -FromPackage
-#                                          # 不吃裸 boot.bin，改吃 build\boot_update.bin：
-#                                          # 先验头（magic/size/crc/签名），再剥掉 128 B
-#                                          # 写到 out\tmp，烧写前就把坏包挡掉
+# v1.12 起 Flash 头部是"跳板 + boot 双副本"，不再有 64 KB 单运行区：
+#   S0     0x08000000  16 KB  跳板（永不擦，两个 boot 副本都坏时靠它出手）
+#   S1-S3  0x08004000  48 KB  boot 副本 A（前 128 B 是镜像头，payload 从 +0x80 起）
+#   S4     0x08010000  64 KB  boot 副本 B（同上）
+#   S5-S7  0x08020000 384 KB  app 槽 A
+#   S8-S11 0x08080000 512 KB  app 槽 B
 #
-# 地址约定（REQ-OTA-001，见 docs\reqs\ota-upgrade\ota-upgrade.md）：
-#   boot -> 0x08000000（扇区 0-3，64 KB 运行区；扇区 4 是自更新暂存区，不在此烧）
-#   A    -> 0x08020000（扇区 5-7，384 KB）  升级包 = 128 B 头 + runtime.bin
-#   B    -> 0x08080000（扇区 8-11，512 KB） 升级包 = 128 B 头 + runtime-b.bin
+#   .\scripts\flash.ps1 -Mode migrate  # v1.11 -> v1.12 一次性迁移：先写副本 A，再写跳板
+#   .\scripts\flash.ps1 -Mode jumper   # 只烧跳板（S0）。跳板一旦烧上，旧布局 boot 就没了
+#   .\scripts\flash.ps1 -Mode boota    # 只烧 boot 副本 A（整包，含 128 B 头）
+#   .\scripts\flash.ps1 -Mode bootb    # 只烧 boot 副本 B（整包）
+#   .\scripts\flash.ps1 -Mode all      # 全片擦除 -> 跳板 -> 副本 A -> app 包到 B 槽
+#   .\scripts\flash.ps1 -Mode a|b      # 只把 app 升级包写到对应槽
+#   .\scripts\flash.ps1 -Mode all -DryRun
 #
-# 单槽时代的 staging（0x080E0000）已被 B 槽占用，不再有"先烧暂存区再搬运"。
+# -Mode boot 已被拒绝：新 boot.bin 链接在 0x08004080，烧到 0x08000000 会整体错位 128 B。
+#
+# boot 副本一律烧"整包"（128 B 头 + payload），不剥头：
+# 副本区间本身就是 [头][payload] 结构，剥头写进去等于把 payload 前移 128 B。
 param(
-    [ValidateSet('all', 'boot', 'a', 'b')][string]$Mode = 'all',
-    [string]$BootElf,
-    [string]$UpdateBin,
+    [ValidateSet('all', 'migrate', 'jumper', 'boota', 'bootb', 'boot', 'a', 'b')][string]$Mode = 'all',
+    [string]$JumperBin,
     [string]$BootPkg,
-    [switch]$FromPackage,      # boot 部分改从升级包剥头烧写（默认仍烧裸 boot.bin）
+    [string]$UpdateBin,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -30,51 +32,24 @@ $BootRoot = Split-Path -Parent $PSScriptRoot
 $OpenOcd  = 'D:\ExPrograms\DevelopTool\Openocd\bin\openocd.exe'
 $OcdBase  = 'D:\ExPrograms\DevelopTool\Openocd\openocd\scripts'
 
-# 槽基址 / 大小（与 boot/fml/fml_image.h 一致）
+# 与 boot/fml/fml_image.h 严格一致（check_parity.py 会核对头文件，这里只做烧写护栏）
+$BootCopy = @{
+    jumper = @{ Base = 0x08000000; Size = 0x4000;  VecLo = 0x08000000; VecHi = 0x08004000; Name = '跳板 S0' }
+    boota  = @{ Base = 0x08004000; Size = 0xC000;  VecLo = 0x08004080; VecHi = 0x08010000; Name = 'boot A S1-S3' }
+    bootb  = @{ Base = 0x08010000; Size = 0x10000; VecLo = 0x08010080; VecHi = 0x08020000; Name = 'boot B S4' }
+}
 $SlotInfo = @{
     a = @{ Base = 0x08020000; Size = 0x60000; Pkg = 'update.bin' }
     b = @{ Base = 0x08080000; Size = 0x80000; Pkg = 'update-b.bin' }
 }
 
-# 绑运行区要用裸 boot.bin，不能给 boot.elf：OpenOCD 解析 ELF 段时会把文件偏移
-# 当成地址（报 no flash bank found for address 0x10000000，随后 Verify Failed），
-# 实机第一次烧写就是这么失败的。boot.bin 就是运行区 S0-S3 的原始镜像。
-if (-not $BootElf) { $BootElf = Join-Path $BootRoot 'build\boot.bin' }
-
-# -FromPackage：不吃裸 boot.bin，改吃升级包，剥掉 128 B 头再烧。
-# 好处是烧写前就把 magic/size/CRC32/HMAC 签名全验一遍——裸 bin 直烧没有这个能力；
-# 代价是多一次临时文件落地（out\tmp），所以救砖默认仍走裸 bin。
-if ($FromPackage -and ($Mode -in @('boot', 'all'))) {
-    if (-not $BootPkg) { $BootPkg = Join-Path $BootRoot 'build\boot_update.bin' }
-    if (-not (Test-Path $BootPkg)) { throw "找不到 $BootPkg，先跑 .\scripts\pack.ps1 -Target boot" }
-
-    $Python = (Get-Command python -ErrorAction SilentlyContinue).Source
-    if (-not $Python) { $Python = 'D:\ExPrograms\DevelopTool\Python314\python.exe' }
-    Write-Host "[flash] 校验升级包 $BootPkg" -ForegroundColor Cyan
-    & $Python (Join-Path $BootRoot 'tools\mkupdate.py') $BootPkg --dump
-    if ($LASTEXITCODE -ne 0) { throw '升级包自检失败（头/CRC/签名不对），拒绝烧写' }
-
-    $pb = [IO.File]::ReadAllBytes($BootPkg)
-    if ($pb.Length -le 128) { throw "$BootPkg 只有 $($pb.Length) B，不是整包" }
-    $plSize = [BitConverter]::ToUInt32($pb, 8)
-    if (([int64]128 + $plSize) -ne $pb.Length) {
-        throw ("包头 size={0} 与文件长度 {1} 不符（包被截断或多出尾巴）" -f $plSize, $pb.Length)
-    }
-    $plReset = [BitConverter]::ToUInt32($pb, 0x84)
-    if (($plReset -lt 0x08000000) -or ($plReset -ge 0x08010000)) {
-        throw ("payload 复位向量 0x{0:X8} 不在运行区 0x08000000-0x0800FFFF 内" -f $plReset)
-    }
-    if ($plSize -gt 64KB) { throw ("payload {0} B 超过 64 KB 运行区" -f $plSize) }
-
-    $tmpDir = Join-Path (Split-Path -Parent $BootRoot) 'out\tmp'
-    New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-    $payload = Join-Path $tmpDir 'boot_payload.bin'
-    $fs = [IO.File]::Create($payload)
-    try { $fs.Write($pb, 128, [int]$plSize) } finally { $fs.Dispose() }
-    Write-Host ("[flash] 剥头 -> {0}（{1} B，v{2}，crc=0x{3:X8}）" -f $payload, $plSize,
-        [BitConverter]::ToUInt16($pb, 6), [BitConverter]::ToUInt32($pb, 12)) -ForegroundColor DarkGray
-    $BootElf = $payload
+if ($Mode -eq 'boot') {
+    throw ("-Mode boot 已废弃：boot.bin 现在链接在 0x08004080，烧到 0x08000000 会整体错位 128 B。" +
+           "只烧副本用 -Mode boota / bootb，首次迁移用 -Mode migrate。")
 }
+
+if (-not $JumperBin) { $JumperBin = Join-Path $BootRoot 'jumper\build\jumper.bin' }
+if (-not $BootPkg)   { $BootPkg   = Join-Path $BootRoot 'build\boot_update.bin' }
 
 # 每个模式只接受链接在该槽的包：A 槽用 runtime.bin 打的 update.bin，
 # B 槽（含 all，因为 all 写 B 槽）用 runtime-b.bin 打的 update-b.bin。
@@ -83,15 +58,44 @@ if (-not $PSBoundParameters.ContainsKey('UpdateBin')) {
     $UpdateBin = Join-Path $BootRoot "build\$wanted"
 }
 
-if ($Mode -in @('all', 'boot') -and -not (Test-Path $BootElf)) {
-    throw "找不到 $BootElf，先运行 .\scripts\build.ps1"
-}
-if ($Mode -ne 'boot' -and -not (Test-Path $UpdateBin)) {
-    throw "找不到 $UpdateBin，先用 .\scripts\pack.ps1 -Bin <app.bin> [-Slot a|b] 打包"
-}
 if (-not (Test-Path $OpenOcd)) { throw "找不到 OpenOCD: $OpenOcd" }
 
-# 包内复位向量（头 128 B 之后第 2 个字）必须落在目标槽内，拦下“A 包写进 B 槽”
+# ---- 校验：烧写前把错包挡掉，擦除不可逆 ----
+function Assert-BootCopy([string]$Path) {
+    if (-not (Test-Path $Path)) { throw "找不到 $Path，先跑 .\scripts\build.ps1" }
+    $b = [IO.File]::ReadAllBytes($Path)
+    if ($b.Length -le 128) { throw "$Path 只有 $($b.Length) B，不是整包（副本必须带头）" }
+    $magic = [BitConverter]::ToUInt32($b, 0)
+    if ($magic -ne 0x544F4F42) { throw ("$Path magic=0x{0:X8} 不是 0x544F4F42，不是 boot 包" -f $magic) }
+    $plSize = [BitConverter]::ToUInt32($b, 8)
+    if (([int64]128 + $plSize) -ne $b.Length) {
+        throw ("包头 size={0} 与文件长度 {1} 不符（截断或多出尾巴）" -f $plSize, $b.Length)
+    }
+    $reset = [BitConverter]::ToUInt32($b, 0x84)
+    foreach ($k in @('boota', 'bootb')) {
+        $c = $BootCopy[$k]
+        if (($reset -ge $c.VecLo) -and ($reset -lt $c.VecHi)) { return $k }
+    }
+    throw ("payload 复位向量 0x{0:X8} 不落在任何 boot 副本内（A 0x08004080-0x0800FFFF / B 0x08010080-0x0801FFFF）" -f $reset)
+}
+
+function Assert-Jumper([string]$Path) {
+    if (-not (Test-Path $Path)) { throw "找不到 $Path，先跑 .\jumper\build.ps1 -Real" }
+    $b = [IO.File]::ReadAllBytes($Path)
+    if ($b.Length -gt $BootCopy['jumper'].Size) {
+        throw ("跳板 {0} B 超过 S0 的 {1} B" -f $b.Length, $BootCopy['jumper'].Size)
+    }
+    $msp   = [BitConverter]::ToUInt32($b, 0)
+    $reset = [BitConverter]::ToUInt32($b, 4)
+    if (($msp -lt 0x20000000) -or ($msp -gt 0x20020000)) {
+        throw ("跳板 MSP 0x{0:X8} 不在 SRAM 内" -f $msp)
+    }
+    if (($reset -lt 0x08000000) -or ($reset -ge 0x08004000)) {
+        throw ("跳板 Reset 0x{0:X8} 不在 S0 内（必须链接在 0x08000000）" -f $reset)
+    }
+}
+
+# 包内复位向量（头 128 B 之后第 2 个字）必须落在目标槽内，拦下"A 包写进 B 槽"
 function Assert-PackageSlot([string]$Pkg, [string]$Slot) {
     $info = $SlotInfo[$Slot]
     $fs = [System.IO.File]::OpenRead($Pkg)
@@ -107,14 +111,48 @@ function Assert-PackageSlot([string]$Pkg, [string]$Slot) {
         throw ("$Pkg 的复位向量 0x{0:X8} 不在槽 {1}（0x{2:X8}–0x{3:X8}）内，疑似拿错槽的包" -f $reset, $Slot, $lo, $hi)
     }
 }
-if ($Mode -eq 'a') { Assert-PackageSlot $UpdateBin 'a' }
-if ($Mode -eq 'b') { Assert-PackageSlot $UpdateBin 'b' }
-if ($Mode -eq 'all') { Assert-PackageSlot $UpdateBin 'b' }
+
+$needJumper  = $Mode -in @('all', 'migrate', 'jumper')
+$needBootPkg = $Mode -in @('all', 'migrate', 'boota', 'bootb')
+$needAppPkg  = $Mode -in @('all', 'a', 'b')
+
+if ($needJumper)  { Assert-Jumper $JumperBin }
+$pkgCopy = $null
+if ($needBootPkg) {
+    if (-not (Test-Path $BootPkg)) { throw "找不到 $BootPkg，先跑 .\scripts\pack.ps1 -Target boot" }
+    $pkgCopy = Assert-BootCopy $BootPkg
+    if ($Mode -eq 'boota' -and $pkgCopy -ne 'boota') {
+        throw "$BootPkg 里是 $pkgCopy 的镜像，不能烧进副本 A"
+    }
+    if ($Mode -eq 'bootb' -and $pkgCopy -ne 'bootb') {
+        throw "$BootPkg 里是 $pkgCopy 的镜像，不能烧进副本 B"
+    }
+}
+if ($needAppPkg) {
+    if (-not (Test-Path $UpdateBin)) {
+        throw "找不到 $UpdateBin，先用 .\scripts\pack.ps1 -Bin <app.bin> [-Slot a|b] 打包"
+    }
+    if ($Mode -eq 'a')   { Assert-PackageSlot $UpdateBin 'a' }
+    if ($Mode -eq 'b')   { Assert-PackageSlot $UpdateBin 'b' }
+    if ($Mode -eq 'all') { Assert-PackageSlot $UpdateBin 'b' }
+}
+
+$aAddr = '0x{0:X8}' -f $SlotInfo['a'].Base
+$bAddr = '0x{0:X8}' -f $SlotInfo['b'].Base
+$jAddr = '0x{0:X8}' -f $BootCopy['jumper'].Base
 
 $lines = @()
 switch ($Mode) {
-    'boot' {
-        $lines += "program {$BootElf} 0x08000000 verify"
+    'jumper' {
+        $lines += "program {$JumperBin} $jAddr verify"
+        $lines += 'reset run'
+    }
+    'boota' {
+        $lines += ("program {$BootPkg} 0x{0:X8} verify" -f $BootCopy['boota'].Base)
+        $lines += 'reset run'
+    }
+    'bootb' {
+        $lines += ("program {$BootPkg} 0x{0:X8} verify" -f $BootCopy['bootb'].Base)
         $lines += 'reset run'
     }
     { $_ -in @('a', 'b') } {
@@ -122,12 +160,21 @@ switch ($Mode) {
         $lines += "program {$UpdateBin} $addr verify"
         $lines += 'reset run'
     }
+    # 迁移：不动 app 槽，也不 mass_erase。
+    # 顺序是"先副本 A、后跳板"：写副本 A 期间 S0 还是旧 boot，掉电只是白写；
+    # 反过来先写跳板，跳板一跳发现副本 A 无效就停机，只能 SWD 重来。
+    'migrate' {
+        $lines += 'reset halt'
+        $lines += ("program {$BootPkg} 0x{0:X8} verify" -f $BootCopy['boota'].Base)
+        $lines += "program {$JumperBin} $jAddr verify"
+        $lines += 'reset run'
+    }
     'all' {
         $lines += 'reset halt'
         $lines += 'stm32f4x mass_erase 0'
-        $lines += "program {$BootElf} 0x08000000 verify"
-        $addr = '0x{0:X8}' -f $SlotInfo['b'].Base
-        $lines += "program {$UpdateBin} $addr verify"
+        $lines += "program {$JumperBin} $jAddr verify"
+        $lines += ("program {$BootPkg} 0x{0:X8} verify" -f $BootCopy['boota'].Base)
+        $lines += "program {$UpdateBin} $bAddr verify"
         $lines += 'reset run'
     }
 }

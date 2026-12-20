@@ -38,25 +38,15 @@ int bsl_flash_write(uint32_t addr, const uint8_t *src, uint32_t len);
 void bsl_flash_read(uint32_t addr, uint8_t *dst, uint32_t len);
 
 /**
- * @brief 查 boot 自身所在区（S0-S4 = 运行区 + 暂存区）是否已被写保护。
+ * @brief 查 boot 自身所在区（S0-S4 = 跳板 + 两个副本）是否已被写保护。
  * @return 1 = 五扇区全部受保护，0 = 未保护或部分保护
  * @note  只读 OPTCR，不修改选项字节：boot 若自己去写选项字节，一旦写错就会
  *        把自己永久锁成只读。真正的加固由 scripts/protect.ps1 经调试口执行。
+ *
+ * v1.12 起 S0-S4 的语义是"跳板 S0 + boot A S1-S3 + boot B S4"。
+ * boot 自更新只写非活动副本，所以"全保护"必然收不了包——
+ * 判断粒度选最严的五扇区全保护，宁可让用户先显式放开，也不要在半保护状态下写。
  */
-int bsl_flash_wrp_s0_s3(void);
-
-/**
- * @brief 查 boot 运行区（S0-S3，64 KB）是否被写保护。
- * @return 1 = S0-S3 全受保护（boot 自更新必然失败）；0 = 至少一个可写
- * @note  boot 自更新要把新镜像搬进 S0-S3，所以判断粒度必须是这四个扇区，
- *        用 bsl_flash_wrp_s0_s3 会漏掉"只保护了暂存区 S4"这种配置。
- */
-int bsl_flash_wrp_run_area(void);
-
-/**
- * @brief 查 boot 暂存区（S4，64 KB）是否被写保护。
- * @return 1 = S4 受保护（boot 自更新收包必然失败）；0 = 可写
- */
-int bsl_flash_wrp_stage_area(void);
+int bsl_flash_wrp_boot_region(void);
 
 #endif /* BSL_FLASH_H */

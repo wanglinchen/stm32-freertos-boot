@@ -43,6 +43,7 @@
 #include "bsl_time.h"
 #include "bsl_uart.h"
 #include "fml_bootota.h"
+#include "fml_bootslot.h"
 #include "fml_floor.h"
 #include "fml_image.h"
 #include "fml_jump.h"
@@ -74,8 +75,10 @@ static void report_reset_cause(void)
 /** 写保护与掉电闸门状态：只做可见化，不阻止启动。 */
 static void report_protection(void)
 {
-    if (bsl_flash_wrp_s0_s3() == 0) {
-        bsl_uart_puts("[boot] warn: boot sectors S0-S4 not fully write-protected\r\n");
+    if (bsl_flash_wrp_boot_region() == 0) {
+        /* 量产态应把 S0-S4（跳板 + 两个副本）全保护；未保护只提示，不阻止启动，
+         * 否则一上电就卡住反而更难救。 */
+        bsl_uart_puts("[boot] warn: boot region S0-S4 not fully write-protected\r\n");
     }
 
     bsl_uart_puts("[boot] pvd: ");
@@ -263,10 +266,12 @@ int main(void)
     report_protection();
     boot_log_panic();
 
-    /* 1.2d) boot 自身升级：暂存区有待应用的新 boot 就现在搬（REQ-BOOT-014）。
-     * 必须放在任何 Flash 校验/选槽之前：搬运会把 S0-S3 整段换掉，
-     * 之后继续执行的老代码根本不存在。搬运成功时这里不会返回。 */
-    (void)fml_bootota_boot_guard();
+    /* 1.2d) 报到：清 boot 槽记录的 btry（REQ-BOOT-015）。
+     * 跳板每次跳转前把 btry 加一；能执行到这里就说明本副本起得来，把计数清掉。
+     * v1.11 的"暂存区 -> RAM 拷贝器 -> 擦运行区"已删除：boot 升级改由跳板选副本，
+     * boot 自己不再擦写任何正在执行的扇区。必须在任何 Flash 校验之前做——
+     * 它只写 EEPROM，不依赖镜像是否有效。 */
+    (void)fml_bootslot_clear_btry();
 
     /* 1.3~1.4) 触发窗口：Y/B/R 与 KEY1 */
     input_window();
