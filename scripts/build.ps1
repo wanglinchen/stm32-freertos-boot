@@ -98,3 +98,50 @@ if ($binLen -gt 64KB) {
     throw "boot image too large for run area"
 }
 Write-Host "[build] ok -> $BuildDir\boot.elf" -ForegroundColor Green
+
+# 升级包与 boot.bin 的一致性检查（两种失败各有不同的后果）：
+#   1) 包头声明的 size/crc 与当前 boot.bin 不同 → 包是上一轮打的"过期包"，
+#      拷到卡上/串口发出去就会刷进旧固件（而且版本号可能还更高）；
+#   2) 包头声明的 crc 与包内 payload 实测不符 → 包文件本身坏了/被改过。
+function Get-Crc32([byte[]]$Bytes) {
+    $tbl = New-Object 'uint32[]' 256
+    for ($i = 0; $i -lt 256; $i++) {
+        [uint32]$c = [uint32]$i
+        for ($k = 0; $k -lt 8; $k++) {
+            if ($c -band 1) { $c = [uint32]([int64]3988292384 -bxor ([int64]$c -shr 1)) }
+            else { $c = [uint32]([int64]$c -shr 1) }
+        }
+        $tbl[$i] = $c
+    }
+    [int64]$acc = 4294967295
+    foreach ($by in $Bytes) {
+        $acc = [int64]$tbl[[int](($acc -bxor $by) -band 0xFF)] -bxor ([int64]$acc -shr 8)
+    }
+    return [uint32]([int64]$acc -bxor 4294967295)
+}
+
+$Pkg = Join-Path $BuildDir 'boot_update.bin'
+if (Test-Path $Pkg) {
+    $pb = [IO.File]::ReadAllBytes($Pkg)
+    if ($pb.Length -gt 128) {
+        $pkgSize = [BitConverter]::ToUInt32($pb, 8)
+        $pkgCrc = [BitConverter]::ToUInt32($pb, 12)
+        $pkgVer = [BitConverter]::ToUInt16($pb, 6)
+        $binCrc = Get-Crc32 ([IO.File]::ReadAllBytes((Join-Path $BuildDir 'boot.bin')))
+        $plCrc = Get-Crc32 ($pb[128..($pb.Length - 1)])
+
+        if ($pkgCrc -ne $plCrc) {
+            Write-Host ("[build] ERROR: build\boot_update.bin 自身损坏" ) -ForegroundColor Red
+            Write-Host ("        包头 crc=0x{0:X8}，payload 实测 0x{1:X8}（重打：.\scripts\pack.ps1 -Target boot）" -f $pkgCrc, $plCrc) -ForegroundColor Red
+        }
+        elseif (($pkgSize -ne $binLen) -or ($pkgCrc -ne $binCrc)) {
+            Write-Host ("[build] WARN: build\boot_update.bin 已过期" ) -ForegroundColor Yellow
+            Write-Host ("        包内 v{0} size={1} crc=0x{2:X8}，当前 boot.bin size={3} crc=0x{4:X8}" -f `
+                    $pkgVer, $pkgSize, $pkgCrc, $binLen, $binCrc) -ForegroundColor Yellow
+            Write-Host ("        要出卡上的 BOOT.BIN 就重打：.\scripts\pack.ps1 -Target boot -Ver <n>" ) -ForegroundColor Yellow
+        }
+        else {
+            Write-Host ("[build] 升级包与 boot.bin 一致（v{0}, crc=0x{1:X8}）" -f $pkgVer, $pkgCrc) -ForegroundColor DarkGray
+        }
+    }
+}

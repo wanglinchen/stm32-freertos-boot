@@ -750,6 +750,26 @@ cd ..\boot
 `-Mode` 是 `all` / `boot` / `a` / `b`（`update` 已随 staging 取消）；`all` 默认用 `update-b.bin`。
 `pack.ps1 -Target boot` 会额外校验 Reset 落在 `0x08000000..0x08010000`，防止把 app 包当 boot 包打。
 
+### 9.1 为什么 boot 有两个产物
+
+| 产物 | 形态 | 唯一用途 |
+|---|---|---|
+| `build\boot.bin` | 裸镜像，首 8 字节 = MSP + Reset | 写进运行区 `0x08000000`（SWD 烧录、救砖） |
+| `build\boot_update.bin` | 128 B 头 + 同一份 payload | 进升级通道（卡上 `BOOT.BIN`、boot OTA、串口） |
+
+这不是冗余：Cortex-M 复位固定从 `0x08000000` 取 MSP、`+4` 取 Reset，运行区里带上 128 B 头，
+复位后取到的是 `'BOOT'` 魔数当栈顶，一秒都跑不起来。反过来升级通道要的就是带头包（版本 / size / crc / 签名都在头里）。
+两者必须是**同一份 payload 的两个化身**——下面两条护栏就是守这件事的。
+
+- `build.ps1` 链接成功后自动比对 `build\boot_update.bin` 的包头与当前 `boot.bin`：
+  - 包头 `crc32` 与包内 payload 实测不符 → **ERROR 包自身损坏**；
+  - 包头 `size`/`crc32` 与当前 `boot.bin` 不符 → **WARN 包已过期**（改完代码忘了重打，拷上卡就是刷旧固件），
+    并打印重打命令。
+- `flash.ps1 -Mode boot -FromPackage`：不吃裸 `boot.bin`，改吃 `build\boot_update.bin`——
+  先 `mkupdate.py --dump` 全验（magic/CRC/签名）→ 验 `128+size == 文件长`、payload 的 Reset 落在
+  `0x08000000..0x0800FFFF`、payload ≤ 64 KB → 剥头到 `out\tmp\boot_payload.bin` → 烧写并校验。
+  适合"手上只有包、想知道它到底能不能进运行区"的场景；日常开发仍走默认的裸 `boot.bin`。
+
 **写保护与烧录的先后关系**：启用 WRP 后全片擦除会报 `WRPERR`，
 标准流程是"`disable` → 烧 → `run`"。用 `enable`（S0-S4 全保护）会让 boot 自更新失效，
 因为暂存区写不进去——这是两个档位存在的全部理由。
