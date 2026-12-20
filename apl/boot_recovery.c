@@ -10,6 +10,11 @@
  *   fault=0：主动按 R 进来自检/操作，红灯常亮、只"嘀"一声确认，之后静音；
  *   fault=2：故障路径自测，立刻武装且输入不可取消，用来验证"红闪+滴滴到看门狗复位"。
  *
+ * 重试上限（fml_recov.h）：fault=1 每次进这里都会把 EEPROM 里的恢复计数 +1，
+ *   超过 FML_RECOV_MAX 次就不再武装 IWDG、蜂鸣静音（红灯继续 1 Hz 闪），
+ *   停在 shell 等人处理；fault=2 不受限（它会立刻武装，本身就是测试手段）。
+ *   计数在"跳转 runtime 前"清零，所以只有连续进不来才会累积。
+ *
  * 蜂鸣器约定（REQ-SAFE-001 R-SAFE-8）：任何情况下都不得长鸣。
  */
 #include "boot_recovery.h"
@@ -24,6 +29,7 @@
 #include "bsl_uart.h"
 #include "bsl_wdt.h"
 #include "fml_image.h"
+#include "fml_recov.h"
 
 /** 命令行动作 -> 对应通道；返回 1 表示"通道处理完已回到 shell"。 */
 static int dispatch_cli(int act)
@@ -82,6 +88,30 @@ void boot_recovery_enter(int fault)
     int alarming = (fault != 0);
     int wdt_armed = 0;
     const int hard = (fault >= 2);         /* faulttest：不等宽限，立刻武装 */
+    int auto_retry = 1;                    /* 0 = 连续失败次数已超上限，只等人 */
+
+    if (fault != 0) {
+        /* 跨复位的重试计数：两槽都坏时每次复位都会再进这里。
+         * 超过 FML_RECOV_MAX 次就不再武装 IWDG——否则没人处理的设备会整夜
+         * "闪灯 + 滴滴 + 6 s 复位"空转，既吵又看不出它其实在等人工。 */
+        uint8_t rcnt = 0U;
+        (void)fml_recov_bump(&rcnt);
+        if ((hard == 0) && (rcnt > FML_RECOV_MAX)) {
+            auto_retry = 0;
+            boot_ind_fault_mute();
+            bsl_uart_puts("[boot] give up auto-retry (");
+            bsl_uart_putu(rcnt);
+            bsl_uart_puts("/");
+            bsl_uart_putu(FML_RECOV_MAX);
+            bsl_uart_puts("), red led keeps blinking, waiting for manual recovery\r\n");
+        } else {
+            bsl_uart_puts("[boot] recovery attempt ");
+            bsl_uart_putu(rcnt);
+            bsl_uart_puts("/");
+            bsl_uart_putu(FML_RECOV_MAX);
+            bsl_uart_puts("\r\n");
+        }
+    }
 
     if (hard != 0) {
         bsl_uart_puts("[boot] fault test: red 1 Hz + beep, until watchdog reset (6 s)\r\n");
@@ -92,7 +122,7 @@ void boot_recovery_enter(int fault)
     for (;;) {
         if (alarming != 0) {
             boot_ind_fault_poll();         /* 红灯 1 Hz、蜂鸣同频同相（每周期 100 ms） */
-            if ((wdt_armed == 0) &&
+            if ((wdt_armed == 0) && (auto_retry != 0) &&
                 ((uint32_t)(bsl_time_ms() - alarm_start) >= BSL_WDT_GRACE_MS)) {
                 bsl_uart_puts("[boot] fault: beeping until watchdog reset\r\n");
                 bsl_wdt_start_fault();     /* 之后不再喂狗，到点复位 */

@@ -38,6 +38,14 @@ void boot_ind_fault(void);
 /** 故障驻留环里每轮调用一次：按相位摆红灯与蜂鸣（非阻塞）。 */
 void boot_ind_fault_poll(void);
 
+/**
+ * @brief 静音：红灯继续 1 Hz 闪，蜂鸣不再响。
+ *
+ * 用在"自动重试已经放弃、只剩等人来处理"的状态（见 fml_recov.h 的重试上限）：
+ * 那时还会持续驻留很久，再一直滴就是噪音。故障本身仍然看得见。
+ */
+void boot_ind_fault_mute(void);
+
 /** 解除告警：静音，红灯转为常亮驻留提示。 */
 void boot_ind_fault_stop(void);
 

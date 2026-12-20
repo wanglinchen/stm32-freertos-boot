@@ -56,6 +56,7 @@ $Sources = @(
     'bsl\bsl_usb.c'
     'apl\boot_cli.c'
     'fml\fml_panic.c'
+    'fml\fml_recov.c'
     'fml\fml_image.c'
     'fml\fml_meta.c'
     'fml\fml_ota.c'

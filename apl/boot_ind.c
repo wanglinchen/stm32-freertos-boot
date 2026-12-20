@@ -24,6 +24,7 @@
 static uint32_t s_last_toggle;
 static uint32_t s_fault_anchor;
 static int      s_fault_on;        /* 1 = 故障驻留中，poll 才驱动灯与蜂鸣 */
+static int      s_fault_mute;      /* 1 = 只闪灯不响（自动重试已放弃，等人工） */
 
 /* 到点翻转一次蓝灯；由 boot_ind_blink 反复调用维持节奏 */
 static void ind_poll(void)
@@ -75,7 +76,14 @@ void boot_ind_fault(void)
     bsl_led_all_off();
     s_fault_anchor = bsl_time_ms();
     s_fault_on     = 1;
+    s_fault_mute   = 0;
     bsl_led_set(BSL_LED_RED, 1);
+}
+
+void boot_ind_fault_mute(void)
+{
+    s_fault_mute = 1;
+    bsl_buzzer_set(0);
 }
 
 void boot_ind_fault_poll(void)
@@ -87,7 +95,7 @@ void boot_ind_fault_poll(void)
 
     bsl_led_set(BSL_LED_RED, (ph < IND_FAULT_ON_MS) ? 1 : 0);
     /* 只有声源和灯同一相位，"滴滴"才对得上闪 —— 且每周期只响 100 ms */
-    bsl_buzzer_set((ph < BSL_BUZZER_ON_MS) ? 1 : 0);
+    bsl_buzzer_set(((s_fault_mute == 0) && (ph < BSL_BUZZER_ON_MS)) ? 1 : 0);
 }
 
 void boot_ind_fault_stop(void)

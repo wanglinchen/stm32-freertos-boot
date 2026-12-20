@@ -3,10 +3,10 @@
 | 项 | 内容 |
 | --- | --- |
 | 文档编号 | REQ-SAFE-001 |
-| 版本 | v1.3 |
-| 日期 | 2026-12-19 |
+| 版本 | v1.4 |
+| 日期 | 2026-12-20 |
 | 适用对象 | `boot`（bootloader）、`runtime`（需遵守 IWDG 与复位标志约定） |
-| 状态 | R-SAFE-1～13 **已实现**（v1.1 补 PVD 闸门；v1.2 补防降级、签名、boot 自更新安全条款；v1.3 补"所有升级通道共用同一套闸门"）；读保护 RDP 不启用（见 Q1） |
+| 状态 | R-SAFE-1～14 **已实现**（v1.1 补 PVD 闸门；v1.2 补防降级、签名、boot 自更新安全条款；v1.3 补"所有升级通道共用同一套闸门"；v1.4 补"自恢复有界 + 健康确认窗口"）；读保护 RDP 不启用（见 Q1） |
 | 关联需求 | `REQ-OTA-001`（A/B 双槽与串口升级）、`REQ-LED-001`（灯语与蜂鸣）、`REQ-BOOT-012`（防降级）、`REQ-BOOT-013`（签名）、`REQ-BOOT-014`（boot 自更新） |
 
 ## 1. 背景
@@ -31,12 +31,13 @@ bootloader 是整块板子上**唯一必须永远可用**的那段代码，但�
 | R-SAFE-5 | boot 启动时读 `RCC_CSR` 复位标志，打印成 `por/bor/pin/iwdg/wwdg/sft/lpwr` 短串；看门狗复位额外打印一行提示；打印后写 `RMVF` 清除，使 app 读到干净状态 | 已实现 |
 | R-SAFE-6 | 镜像校验中，Reset 向量必须落在**本镜像 payload 区间** `[payload, payload + size)`，不能只检查“落在 Flash 内” | 已实现 |
 | R-SAFE-7 | 欠压检测（PVD）：擦写 Flash 前开启 PVD，电压跌破阈值时中止擦写并进异常态 | **已实现**：`bsl/bsl_pvd.c` 2.7 V 闸门，`bsl_flash` 擦除前与每 256 B 写入前复查，返回 -3；`fml_ota` 报 `abort: VDD below PVD threshold` |
-| R-SAFE-8 | 异常态驻留**不得长鸣**：无可用镜像时红灯 1 Hz 闪 + 与灯同相的蜂鸣（每周期只在灯亮开头响 100 ms，占空比 10%），响到 IWDG 复位（约 6 s）后重来；1.5 s 内有人按串口则静音、不武装看门狗，恢复 shell 留给人用（v1.10 取代 v1.6 的"限时 30 s 静音"，v1.7 的 `led-indicator.md` 把常亮改为红闪 + 同频蜂鸣） | 已实现（`boot_recovery_enter()` + `boot_ind_fault_poll()`，驻留期间提供串口命令行） |
+| R-SAFE-8 | 异常态驻留**不得长鸣**：无可用镜像时红灯 1 Hz 闪 + 与灯同相的蜂鸣（每周期只在灯亮开头响 100 ms，占空比 10%），响到 IWDG 复位（约 6 s）后重来；1.5 s 内有人按串口则静音、不武装看门狗，恢复 shell 留给人用（v1.10 取代 v1.6 的"限时 30 s 静音"，v1.7 的 `led-indicator.md` 把常亮改为红闪 + 同频蜂鸣）。**v1.4 起重试有界**：连续进恢复模式超过 5 次（`FML_RECOV_MAX`）就停止自动复位，蜂鸣静音、红灯继续 1 Hz 闪，停在 shell 等人处理 | 已实现（`boot_recovery_enter()` + `boot_ind_fault_poll()` + `fml/fml_recov.c`，驻留期间提供串口命令行） |
 | R-SAFE-9 | **防降级**：`img_ver` 低于 EEPROM 中记录的下限（floor）的镜像，即使 CRC 与签名都对，也必须判为不可用、不参与选槽 | **已实现**（v1.2）：`fml/fml_floor.c`，EEPROM 0xC0，CRC16 保护 + 回读比对 |
 | R-SAFE-10 | **下限不得自动提升**：只有人工在恢复模式 `floor <n>` 才能提升，且 `n` 不得大于当前两槽最高有效版本 | **已实现**（v1.2）：`boot_cli.c cmd_floor()` 上界保护，超限打印 `refuse, no slot has vN (best vM)` |
 | R-SAFE-11 | **镜像必须验签**：`FML_SIGN_REQUIRE=1` 时，未签名镜像（`sig_alg=0`）与验签失败镜像一律拒绝；签名必须覆盖头部关键字段（`img_ver`/`crc32`/`build_id`/`size`），不允许“签名只管 payload” | **已实现**（v1.2）：`fml/fml_sign.c` HMAC-SHA256，覆盖 `sig` 清零后的 128 B 头 + payload；错误码 -8 / -9 |
 | R-SAFE-12 | **boot 自更新必须先暂存再搬运**，搬运代码不得依赖被擦除区域（Flash），且在搬运前后都要能判“包是否有效、运行区是否被写保护” | **已实现**（v1.2）：`fml/fml_bootota.c`，S4 暂存 + `.ramfunc` RAM 拷贝器（`nm` 验在 SRAM），pending 记录 @0xD0 |
 | R-SAFE-13 | **升级通道不得绕过安全闸门**：无论字节来自串口、SD 卡还是调试口，都必须过同一套校验（CRC32 + 验签）与同一套闸门（floor、WRP、PVD）；新增通道只允许替换"字节从哪来" | **已实现**（v1.3）：`fml_sdupdate.c` 复用 `fml_image_check_vec` + `fml_floor` + `bsl_flash`（含 PVD 与 WRP 检查），SD 通道没有任何独立校验 |
+| R-SAFE-14 | **自恢复必须有界，且在恢复前先确认健康**：① runtime 不得在"刚进 main"就清 `btry`，必须稳定运行够一个健康确认窗口（`APP_HEALTH_BEATS` = 10 拍心跳 ≈ 10 s）后才清，否则"能起来但站不住"的镜像永远耗不光 `FML_TRY_MAX`，A/B 回滚对它失效；② boot 恢复模式的重试次数必须跨复位累计并有上限，超限后停止自动复位、只留人工处理，不允许"闪灯 + 滴滴 + 6 s 复位"整夜空转 | **已实现**（v1.4）：`runtime/apl/main/app_main.c` 健康窗口 + `boot/fml/fml_recov.c` 重试计数（EEPROM 0xA0，magic `'RCVR'`，CRC16），跳转 runtime 前清零 |
 
 ## 3. 约定与边界
 
@@ -69,6 +70,9 @@ bootloader 是整块板子上**唯一必须永远可用**的那段代码，但�
 | AC-13 | 把已签名的包改 1 字节（payload 或 `img_ver`）再传 | boot 报 `signature mismatch`（-9）；若同时 CRC 坏了则报 `crc32 mismatch`（-7），两者都可接受，关键是**不写元数据、不切槽** |
 | AC-14 | `pack.ps1 -Target boot` + `ota-send.ps1 -Target boot`，复位观察 | 打印 `boot-upgrade: staged ok, rebooting to apply` → 复位后运行区被替换成新 boot 版本，`nm` 确认搬运函数在 `0x2000xxxx` |
 | AC-15 | 卡上放一个**低于 floor** 的包和一份改过 1 字节的包，各走一次 `sdupdate b` | 前者报 `below anti-rollback floor`、后者报 `crc/signature mismatch`；两次 Flash 内容都不变（`sdupdate` 前先用 `info` 记下两槽 crc 对比） |
+| AC-16 | 正常启动，观察 runtime 前 10 拍心跳 | 启动时打印 `health check armed (10 s before btry is cleared)`；第 10 拍后打印 `healthy after 10 s, attempt counter cleared`，之后 boot 读到 `btry=0`。**已上板**（v11 / boot v21） |
+| AC-17 | 向 `0x1000FFF0` 注入 3（连续三次启动期 panic），复位观察 | boot 依次打印 `attempt 1/3`、`2/3`、`3/3` 且每轮 btry 递增；第 4 次复位打印 `rollback: slot B tried 3 times without clearing btry` 并跳 A 槽（A 槽随后 `boot ok, attempt counter cleared`）。**已上板** |
+| AC-18 | 擦掉两槽首扇区使两槽都无效，连续复位 7 次 | 每轮 `recovery attempt n/5`（n=1…5）并靠 IWDG 6 s 自动复位；第 6 次打印 `give up auto-retry (6/5), red led keeps blinking, waiting for manual recovery`，**不再武装 IWDG、不再复位**，GPIO 采样确认蜂鸣脚恒低（静音）、红灯仍 500 ms 亮 / 500 ms 灭。**已上板** |
 
 ## 5. 非目标
 
@@ -102,6 +106,7 @@ bootloader 是整块板子上**唯一必须永远可用**的那段代码，但�
 | R-SAFE-11 | `boot/fml/fml_sign.c/.h`、`boot/fml/fml_sha256.c/.h`、`boot/fml/fml_sign_key.h`、`boot/fml/fml_image.c`（校验顺序） |
 | R-SAFE-12 | `boot/fml/fml_bootota.c/.h`、`boot/project/stm32f429_boot.ld`（`.ramfunc`）、`boot/project/startup_stm32f429xx.s`（段拷贝） |
 | R-SAFE-13 | `boot/fml/fml_sdupdate.c`（复用 `fml_image_check_vec`/`fml_floor`/`bsl_flash`）、`boot/fml/fml_ota.c`（串口同源）、`boot/apl/boot_main.c`
+| R-SAFE-14 | `runtime/apl/main/app_main.c`（`APP_HEALTH_BEATS` 健康窗口 + `bsl_ota_mark_boot_ok()` / `bsl_panic_rec_clear()`）、`runtime/bsl/bsl_ota.c`；`boot/fml/fml_recov.c/.h`（EEPROM 0xA0，`FML_RECOV_MAX 5`）、`boot/apl/boot_recovery.c`（bump + 超限停复位）、`boot/apl/boot_ind.c`（`boot_ind_fault_mute()`）、`boot/apl/boot_main.c`（跳转前 `fml_recov_clear()`） |
 
 ## 8. 变更记录
 
@@ -111,3 +116,4 @@ bootloader 是整块板子上**唯一必须永远可用**的那段代码，但�
 | v1.1 | 2026-12-19 | R-SAFE-7（PVD 2.7 V 闸门）落地：擦除前与写入每 256 B 复查，低压中止并报错；Q2 拍板“只做闸门不做掉电中断”；R-SAFE-8 实现名改为 `recovery_hold()` |
 | v1.2 | 2026-12-19 | 新增 R-SAFE-9～12：防降级下限（且禁止自动提升）、镜像必须验签且覆盖头字段、boot 自更新必须暂存 + RAM 搬运；WRP 改为三档（新增 `-Action run` 只保护运行区，解决“保护与自更新冲突”）；AC-10～AC-14；Q3/Q5/Q6 拍板 |
 | v1.3 | 2026-12-19 | 新增 R-SAFE-13 与 AC-15：SD 卡通道落地后，明确"任何升级通道都不得绕过验签/floor/WRP/PVD"，`fml_sdupdate.c` 复用 `fml_image_check_vec` 而不是自带一套校验 |
+| v1.4 | 2026-12-20 | 新增 R-SAFE-14 与 AC-16～18：runtime 清 btry 改为"稳定跑满 10 s 才清"（`APP_HEALTH_BEATS`），修掉"能起来但站不住"的镜像绕过 A/B 回滚的缺口；boot 恢复模式加跨复位重试计数（`FML_RECOV_MAX`=5），超限后停止自动复位、蜂鸣静音只留红灯，跳转 runtime 前清零。三项均上板验证（boot v21 / runtime v11） |

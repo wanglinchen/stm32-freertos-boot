@@ -48,6 +48,7 @@
 #include "fml_image.h"
 #include "fml_jump.h"
 #include "fml_meta.h"
+#include "fml_recov.h"
 
 #define FML_BOOT_BLINK_MS   1000U  /* boot 运行态：1 Hz 闪烁的最小展示窗口 */
 #define FML_GREEN_SHOW_MS   300U   /* 跳转前让绿灯亮一下，肉眼可见 */
@@ -331,6 +332,11 @@ int main(void)
     bsl_uart_puts("[boot] jumping to slot ");
     bsl_uart_puts(fml_slot_get(target)->name);
     bsl_uart_puts("\r\n");
+
+    /* 走到这里说明两槽里至少有一个能用、不是"进不去"的状态：
+     * 把恢复模式重试计数清掉，避免把隔了很久的几次故障累加成"放弃自动重试"。 */
+    (void)fml_recov_clear();
+
     boot_ind_green(FML_GREEN_SHOW_MS);
 
     bsl_board_release_all();

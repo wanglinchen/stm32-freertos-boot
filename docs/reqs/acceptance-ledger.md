@@ -1,6 +1,6 @@
 # bootloader 硬件验收台账
 
-- 版本：boot v1.10（含本轮 3 处链路缺陷修复）
+- 版本：boot v1.12（跳板 + 双副本、恢复模式重试上限）+ runtime v11（健康确认窗口）
 - 日期：2026-12-20
 - 板卡：野火 F429 挑战者 V2（STM32F429IGT6）
 - 工具：OpenOCD + CMSIS-DAP、COM6 @115200 8N1、`scripts/ota-send.ps1`
@@ -106,6 +106,16 @@
 | 恢复模式 | 400 ms 窗口发 `R`，进 shell | `bootinfo` → `active: B (from record, btry=0 seq=23)`、`copy A/B ok v16 crc` 与构建一致；`sig` 列出 app/slot 与 boot 两副本四个签名；`bootclear` → `record cleared, jumper falls back to version` |
 | 错副本包被拒（T7） | 跑在 A 上推 A 包 / 跑在 B 上推 B 包 | `[ota] reject: package is linked for the RUNNING image (reset 0x08009384), target untouched` → `failed=FML_SD_ERR_ACTIVE (-11)`；`jumper` 复查两份副本完好，**一个扇区都没擦** |
 | 正确副本包（回归） | 跑在 B 上推 A 包 | `erasing A` 出现在首块判归属之后 → `done: v19 payload=29812 crc=0xE2FA2215 sig=ok` → `copy A v19 ready` → 切记录 → 复位 `rec slot=A` → `pick A reason=1` |
+
+### 2.2 故障自恢复补强（2026-12-20，boot v21 / runtime v11）
+
+| 用例 | 操作 | 实测 |
+| --- | --- | --- |
+| 健康确认窗口（SAFE AC-16） | 正常复位，抓 COM6 16 s | `ota meta: slot=B attempt=1` → `health check armed (10 s before btry is cleared)` → 心跳 1…9 → 第 10 拍前 `healthy after 10 s, attempt counter cleared`；下次 boot 读 `btry=0` |
+| 三次启动期崩溃回滚（SAFE AC-17） | `0x1000FFF0` 写 10，复位连抓 30 s | `attempt 1/3` → `2/3` → `3/3` 每轮 `[HAL][panic] PANIC: fault injection: panic path`；第 4 次复位 `rollback: slot B tried 3 times without clearing btry` → `boot slot A attempt 1/3` → A 槽 `boot ok, attempt counter cleared` |
+| 恢复模式重试上限（SAFE AC-18） | 擦掉两槽首扇区（`flash erase_sector 0 5 5` / `0 8 8`）造成双槽无效，复位连抓 95 s | `recovery attempt 1/5` … `5/5`，每轮 `fault: beeping until watchdog reset` + 6 s IWDG（`reset cause: pin|iwdg`）；第 6 次 `give up auto-retry (6/5), red led keeps blinking, waiting for manual recovery`，之后**不再复位** |
+| 超限后静音（GPIO 采样） | 停在 give up 态，OpenOCD 采 `GPIOH->ODR` / `GPIOI->ODR` 30 点，100 ms 间隔 | `H=1800`（红亮）/ `H=1C00`（全灭）各约 500 ms 交替、`I=0000` 全程为低 = 蜂鸣不响 |
+| 恢复后回归 | 重打 `update.bin`（槽 a v11）→ `flash.ps1 -Mode a` / `-Mode b` → 复位 | 两槽均 v11（A crc `0x55A35036` / B crc `0x2EF57790`），跳 B、健康窗口过后 `attempt counter cleared`，恢复计数在跳转前清零 |
 
 
 ## 3. 只能人工判定的项（请在板前逐条打勾）

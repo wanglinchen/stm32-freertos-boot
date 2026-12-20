@@ -2,7 +2,7 @@
 
 > 板卡：野火 F429 挑战者 V2（STM32F429IGT6）。灯与蜂鸣的硬件事实取自参考工程设备树
 > `project/dts/fire_board.dtsi`：RGB 三合一（R=PH10 / G=PH11 / B=PH12，共阳低电平点亮）、
-> 有源蜂鸣器（PI11，经 Q2 三极管，高电平响）。灯语需求见 `docs/reqs/led-indicator.md` v1.7。
+> 有源蜂鸣器（PI11，经 Q2 三极管，高电平响）。灯语需求见 `docs/reqs/led-indicator.md` v1.8。
 
 ## 1. 目标与指示灯语义
 
@@ -13,7 +13,7 @@
 | boot 自身升级（收到 `B`，写入非活动副本） | 常亮 | 灭 | 灭 | 静音 |
 | **SD 卡升级（`sdupdate` 或按住 KEY1）** | **常亮** | 灭 | 灭 | 静音 |
 | 校验通过、即将跳转 | 灭 | 常亮 300 ms | 灭 | 静音 |
-| 两槽都无可用镜像（恢复模式驻留） | 灭 | 灭 | **1 Hz 闪烁** | **与红闪同频（每周期前 100 ms，占空比 10%），响到 IWDG 复位（约 6 s）；期间有人按串口则静音** |
+| 两槽都无可用镜像（恢复模式驻留） | 灭 | 灭 | **1 Hz 闪烁** | **与红闪同频（每周期前 100 ms，占空比 10%），响到 IWDG 复位（约 6 s）；期间有人按串口则静音；连续第 6 次起不再复位、只留红闪** |
 | runtime 运行中 | 灭 | 1 Hz 闪烁 | 灭 | 静音 |
 | runtime 出错（fault） | 灭 | **与红同亮灭（合成黄）** | **与绿同亮灭（合成黄）** | **与黄闪同频（每周期前 100 ms），响到 IWDG 复位（约 6 s）** |
 
@@ -42,6 +42,7 @@
 | 故障但现场有人操作 | 宽限 `BSL_WDT_GRACE_MS`（1.5 s）内出现任何串口输入 → 立即静音、**不**武装 IWDG，恢复 shell 留给人用 | `boot_recovery_enter(fault=1)` + `boot_ind_fault_stop()` |
 | 用户主动进恢复 shell（按 `R`） | 只「嘀」一声 100 ms，不武装 IWDG，红灯常亮 | `boot_recovery_enter(fault=0)` |
 | `faulttest` 自检（fault=2） | 立刻武装 IWDG + 红闪同频鸣叫，输入也不取消，用于验证"响到复位" | `boot_cli.c` → `boot_recovery_enter(2)` |
+| 连续进恢复模式超过 5 次（fault=1） | 停止自动复位：静音 + 红灯继续 1 Hz 闪，停在 shell 等人 | `fml_recov_bump()` + `boot_ind_fault_mute()` |
 | 任何串口输入 / 跳转前 | 立即静音 | `recovery_hold()` 内分支、`release_before_jump()` |
 | 正常启动、升级中、正常运行 | 全程静音 | `bsl_buzzer_init()` / `bsl_beep_init()` 先写静音电平再切输出 |
 
@@ -163,6 +164,7 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 | OTA 元数据副本 0/1 | `0x00` / `0x80` | 12 B ×2 | slot / btry / seq |
 | 防降级下限（floor） | `0xC0` | 12 B | `magic('FLOR') | ver_min | rsvd | crc16 | rsvd2`，CRC 覆盖前 8 B |
 | boot 槽记录 | `0x10` / `0x90` | 12 B ×2 | `magic('BTSL') | seq | slot | btry | crc16 | rsvd`，CRC 覆盖前 8 B（v1.12 新增） |
+| 恢复模式重试计数 | `0xA0` | 16 B | `magic('RCVR') | cnt | rsvd | rsvd2 | rsvd3 | crc16 | rsvd4`，CRC 覆盖前 12 B（v1.12 新增，见 §8.3.1） |
 | panic 记录 | `0xE0` | 32 B | 崩溃现场（见 8.2） |
 
 `0xD0` 的 boot 待应用记录（`'PEND'`）在 v1.12 已废弃：升级"写非活动副本 + 切记录"一步完成，
@@ -194,6 +196,7 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
    校验通过但 `img_ver < floor` 的槽额外打印 `below floor vM, rejected` 并按无效处理。
 9. 选槽（见下），`btry+1` **先落盘再跳转**，然后蓝灭、绿亮 300 ms、`fml_jump_to_image(槽基址)`。
 10. 两槽都无效 → 恢复模式：**红灯 1 Hz 闪 + 蜂鸣同频**，同时跑串口命令行（见 8.3），随时可 `upgrade` / `bootup`。
+    宽限 1.5 s 内没人按键就武装 6 s IWDG，靠复位再来一次；**连续第 6 次进恢复模式起不再自动复位**（见 §8.3.1）。
 
 选槽规则（`apl/boot_main.c`）：
 
@@ -205,8 +208,9 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 | 生效槽校验失败，另一槽可用 | 切到另一槽 |
 | 两槽都失败 | 恢复模式 |
 
-`btry` 的另一半在 runtime：`bsl_ota_mark_boot_ok()` 在 `osl_init()` 通过后清零。
-没有这一半，正常系统跑三次就会被判"起不来"而回滚。
+`btry` 的另一半在 runtime：`bsl_ota_mark_boot_ok()` 要等应用**稳定跑满 10 s**（`APP_HEALTH_BEATS` 拍
+1 Hz 心跳）才清零，而不是 `osl_init()` 一过就清。没这一半，正常系统跑三次就会被判"起不来"而回滚；
+只清一半（启动即清）则"能起来但站不住"的镜像永远耗不光 `btry`，回滚对它失效。
 
 ## 6. 升级通道
 
@@ -493,6 +497,22 @@ runtime 崩溃时把现场写进 EEPROM，boot 下次上电打印出来，解决
   `floor <n>` 与 `bootup` 是仅有的两个会改 Flash/EEPROM 状态的命令，前者有上界保护，后者走完整校验。
 - 设计成状态机而非阻塞读行：恢复循环每 tick 只取一个字符，红 1 Hz 闪 + 与灯同频蜂鸣的节奏不受影响（打印 `help` 那 600 B 期间灯会明显卡顿）。
 - 快捷 `Y`/`y` 仍然有效，直接进 app 升级；`B`/`b` 进 boot 升级。
+
+#### 8.3.1 自动重试上限（v1.12）
+
+两槽都坏时每次复位都会再进恢复模式，没有上限就是"整夜闪灯 + 滴滴 + 6 s 复位"空转。所以要跨复位计数：
+
+| 项 | 约定 |
+| --- | --- |
+| 计数位置 | EEPROM `0xA0`，16 B，`magic('RCVR')` + `cnt` + CRC16，坏记录按 0 处理（偏宽松，不会把人锁在外面） |
+| 何时 +1 | `boot_recovery_enter(fault)` 且 `fault != 0`（两槽都坏、选槽无路可走）时 |
+| 何时清零 | 成功跳转 runtime 前（`fml_recov_clear()`），所以只有"连续进不来"才会累积 |
+| 上限 | `FML_RECOV_MAX = 5`；第 6 次打印 `give up auto-retry (6/5), red led keeps blinking, waiting for manual recovery` |
+| 超限行为 | 不再武装 IWDG（不自动复位）、蜂鸣静音（`boot_ind_fault_mute()`），**红灯继续 1 Hz 闪**，停在 shell |
+| 不受限的路径 | `faulttest`（`fault=2`）是自检手段，立刻武装 IWDG，不看计数；主动按 `R` 进来（`fault=0`）不计、不鸣 |
+
+上板实测（擦掉两槽首扇区制造双槽无效）：`recovery attempt 1/5` … `5/5` 逐轮 6 s IWDG 复位，
+第 6 次 `give up auto-retry (6/5)`；GPIO 采样 `I=0000` 恒为不响、红灯仍 500/500 ms 交替。
 
 正常上电、A 槽有镜像时的日志：
 
