@@ -24,7 +24,7 @@ static uint8_t s_blk[BSL_SD_BLOCK_BYTES] __attribute__((aligned(4)));
  */
 static uint8_t          s_use_file;
 static uint32_t         s_src_bytes;        /* 文件模式下文件长度 */
-static char             s_src_label[20];    /* 日志/CLI 用："UPDATE.BIN" 或 "LBA 2048" */
+static char             s_src_label[20];    /* 日志/CLI 用："UPDATE.BIN" 或 "LBA 1024" */
 static fml_fat_t        s_fs;
 static fml_fat_file_t   s_file;
 
@@ -71,7 +71,7 @@ static int src_begin(const char name11[11], const char alt11[11])
     s_src_bytes = 0U;
     {
         /* 不用字面量直接进 11 字节参数：长度不匹配 GCC 会报 stringop-overread */
-        static const char k_raw[9] = { 'L', 'B', 'A', ' ', '2', '0', '4', '8', 0 };
+        static const char k_raw[9] = { 'L', 'B', 'A', ' ', '1', '0', '2', '4', 0 };
         uint32_t i = 0U;
         while (k_raw[i] != '\0') {
             s_src_label[i] = k_raw[i];
@@ -94,16 +94,31 @@ static int src_begin(const char name11[11], const char alt11[11])
     return FML_SD_OK;
 }
 
-/** 读源的第 blk 块（512 B）。返回 0 成功，负值为 FML_SD_ERR_xxx。 */
+/** 读源的第 blk 块（512 B）。返回 0 成功，负值为 FML_SD_ERR_xxx。
+ *  @note 文件模式的最后一块常常不是整 512 B（包长 = 128 B 头 + payload，
+ *        基本不会对齐），这里允许短读并补 0xFF；上层只按 total 写 chunk
+ *        字节，补齐部分不会进 Flash。以前这里要求"必须够 512 B"，
+ *        表现是文件拷贝进卡后刷到最后一块报 read failed。 */
 static int src_read_block(uint32_t blk, uint8_t *buf)
 {
     if (s_use_file != 0U) {
         const uint32_t off = blk * BSL_SD_BLOCK_BYTES;
-        if ((off > s_src_bytes) || ((s_src_bytes - off) < BSL_SD_BLOCK_BYTES)) {
+        uint32_t n;
+
+        if (off >= s_src_bytes) {
             return FML_SD_ERR_HDR;          /* 文件比包头声明的短 */
         }
-        return (fml_fat_read(&s_fs, &s_file, off, buf, BSL_SD_BLOCK_BYTES) == FML_FAT_OK)
-                   ? 0 : FML_SD_ERR_READ;
+        n = s_src_bytes - off;
+        if (n >= BSL_SD_BLOCK_BYTES) {
+            n = BSL_SD_BLOCK_BYTES;
+        }
+        if (fml_fat_read(&s_fs, &s_file, off, buf, n) != FML_FAT_OK) {
+            return FML_SD_ERR_READ;
+        }
+        for (uint32_t i = n; i < BSL_SD_BLOCK_BYTES; i++) {
+            buf[i] = 0xFFU;
+        }
+        return 0;
     }
     return (bsl_sd_read_block(FML_SD_PKG_LBA + blk, buf) == BSL_SD_OK) ? 0 : FML_SD_ERR_READ;
 }

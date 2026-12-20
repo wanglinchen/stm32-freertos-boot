@@ -7,7 +7,7 @@
 #
 # 为什么是"裸块"而不是拷文件：
 #   boot 里没有文件系统（预算只剩约 9 KB），它按固定块号直接读卡。
-#   所以包必须落在 LBA 2048（`FML_SD_PKG_LBA`，1 MB 偏移）起的连续块上。
+#   所以包必须落在 LBA 1024（`FML_SD_PKG_LBA`，512 KB 偏移）起的连续块上。
 #
 # 安全性：
 #   1) 写的是**整个物理磁盘的原始扇区**，写错盘 = 把别的盘前 1 MB 覆盖掉。
@@ -19,7 +19,7 @@ param(
     [switch]$List,
     [int]$Disk = -1,
     [string]$Bin = '',
-    [int]$Lba = 2048,
+    [int]$Lba = 1024,
     [switch]$Yes,
     [switch]$DryRun
 )
@@ -85,6 +85,14 @@ Write-Host ("[sdcard] 目标：Disk {0} {1} {2} GB {3}" -f $d.Number, $d.Friendl
     [math]::Round($d.Size / 1GB, 2), $d.PartitionStyle)
 Write-Host ("[sdcard] 写入区间：[{0}, {1}) = LBA {2}，共 {3} 块" -f $offset, $end, $Lba, ($needBytes / $BlockSize))
 if ($end -gt $d.Size) { Fail "包比磁盘剩余空间大（需要 $needBytes B，盘只有 $($d.Size - $offset) B 可用）" }
+# 落点不能撞到任何一个分区：撞了就会把 FAT32 的 BPB/目录一起覆盖掉
+foreach ($pt in (Get-Partition -DiskNumber $Disk -ErrorAction SilentlyContinue)) {
+    if (($pt.Offset -lt $end) -and (($pt.Offset + $pt.Size) -gt $offset)) {
+        $msg = "落点 LBA {0} 撞到分区 {1}（分区起始 LBA {2}）：继续写会覆盖文件系统，已拒绝。改用文件方式（把 UPDATE.BIN 拷进根目录）或换 -Lba" -f `
+            $Lba, $pt.PartitionNumber, [int]($pt.Offset / $BlockSize)
+        Fail $msg
+    }
+}
 
 if ($DryRun) {
     Write-Host '[sdcard] -DryRun：只检查，不写盘' -ForegroundColor Yellow

@@ -250,17 +250,17 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 | 来源 | 条件 | 怎么放包 |
 | --- | --- | --- |
 | **文件（首选，v1.7）** | 卡是 FAT32 且根目录有 8.3 名 `UPDATE.BIN` / `BOOT.BIN` | 在电脑上把包改名拖进卡根目录即可 |
-| 裸块（回退，v1.6） | 卡不是 FAT32，或根目录没有上述文件 | 按块写：`seek=2048` |
+| 裸块（回退，v1.6） | 卡不是 FAT32，或根目录没有上述文件 | 按块写：`seek=1024` |
 
 `fml_fat32.c` 只做"只读 + 根目录 + 8.3 名"：不写、不建目录、不认长文件名（LFN 项跳过）、
 不认 exFAT、不进子目录。理由很实际——现场只需要"把包拷进去"，不需要在卡上做文件管理；
 而 exFAT 要多写一套目录项与簇位图，收益只是"大于 32 GB 的卡能直接拷"，不值这个预算。
 
-裸块回退沿用 v1.6 的约定（`boot/fml/fml_sdupdate.h` 的 `FML_SD_PKG_LBA`，默认 **2048**，即 1 MB 偏移）：
+裸块回退沿用 v1.6 的约定（`boot/fml/fml_sdupdate.h` 的 `FML_SD_PKG_LBA`，默认 **1024**，即 512 KB 偏移）：
 
 | 偏移 | 内容 |
 | --- | --- |
-| LBA 2048 起 | `update.bin` 整包原样（128 B 头 + payload），连续存放 |
+| LBA 1024 起 | `update.bin` 整包原样（128 B 头 + payload），连续存放 |
 | 其它区域 | 文件模式下由 FAT32 管理；裸块模式下 boot 不看 |
 
 写卡两种办法，任选：
@@ -274,7 +274,7 @@ Copy-Item boot\build\boot_update.bin E:\BOOT.BIN
 boot\scripts\sdcard.ps1 -List
 boot\scripts\sdcard.ps1 -Disk 2 -Bin boot\build\update.bin -Yes
 # 等效裸命令（\\.\PhysicalDriveN 是物理盘，写错盘会毁数据）
-dd if=boot\build\update.bin of=\\.\PhysicalDriveN bs=512 seek=2048 conv=notrunc
+dd if=boot\build\update.bin of=\\.\PhysicalDriveN bs=512 seek=1024 conv=notrunc
 ```
 
 流程（`fml_sdupdate.c`，与串口通道共用校验）：
@@ -283,7 +283,7 @@ dd if=boot\build\update.bin of=\\.\PhysicalDriveN bs=512 seek=2048 conv=notrunc
    12 MHz 跑数据。1 位模式，只用 CLK(PC12)/CMD(PD2)/D0(PC8)。
 2. 认定来源：先 `fml_fat_mount()`（先试整盘即 FAT32，再按 MBR 分区表试分区）+
    `fml_fat_open()` 找 `UPDATE.BIN`（boot 包找 `BOOT.BIN`，找不到互相退让）；
-   都不成立就回到 `FML_SD_PKG_LBA` 读裸块。日志会打出 `from UPDATE.BIN` / `from LBA 2048`。
+   都不成立就回到 `FML_SD_PKG_LBA` 读裸块。日志会打出 `from UPDATE.BIN` / `from LBA 1024`。
 3. 读第一个块取 128 B 头：`magic` / `hdr_ver==2` / `size>0` / 包头+payload 装得下目标区 /
    不越过卡尾（文件模式下比的是文件长度）。任何一条不满足立刻退出，**不动 Flash**。
 4. **先核 Reset 向量再擦**：包头后面 4 字节就是 payload 的 Reset 地址，必须落在目标区范围内。
@@ -299,7 +299,7 @@ dd if=boot\build\update.bin of=\\.\PhysicalDriveN bs=512 seek=2048 conv=notrunc
 CLI（恢复模式）：
 
 ```
-sd                      # 卡类型 / 容量 / 来源（file UPDATE.BIN 或 raw LBA 2048）/ 包信息（只读）
+sd                      # 卡类型 / 容量 / 来源（file UPDATE.BIN 或 raw LBA 1024）/ 包信息（只读）
 sdupdate a              # 把卡上包写进 A 槽
 sdupdate b              # 写 B 槽
 sdupdate boot           # 写 boot 暂存区（下次上电搬运）
@@ -831,13 +831,21 @@ S0-S3 后如果不跟着改，擦完前 32 KB 就往下写，S2/S3 里的旧内�
   floor（8.4）、签名（8.5）、boot 自更新（8.6）、SD 卡通道（6.2）分别已在 v1.4 / v1.5 / v1.6 落地。
 - **SD 卡通道的限制**（v1.6 裸块 / v1.7 文件）：
   - **只认根目录的 8.3 名**（v1.7）：`UPDATE.BIN` / `BOOT.BIN` 放在根目录即可；长文件名、子目录、exFAT 都不认，
-    这类卡要回到裸块写法（`seek=2048`）。卡不是 FAT32 时自动走裸块，无需改配置。
+    这类卡要回到裸块写法（`seek=1024`）。卡不是 FAT32 时自动走裸块，无需改配置。
   - **卡必须能被 SDIO 认到**：劣质卡/接触不良会报 `no card`。文件模式要求卡是 FAT32（FAT16 / exFAT 会 mount 失败并自动回落裸块）。
   - **1 位模式**：只用 CLK/CMD/D0，D1/D2/D3 不接（D2/D3 留给 USART3）。所以带宽上限低，
     满槽 384 KB 约 10 s 量级，其中大头是 Flash 逐字节编程，不是卡。
   - **SDSC（≤2 GB）不承诺容量**：CSD v1 的容量字段本驱动不复刻，`blocks` 返回 0；
     包长度检查退化为"只查目标区大小"。用 ≥4 GB 的 SDHC 卡没有这个问题。
-  - **文件升级尚未插卡实测**：FAT32 解析器已用 host 真镜像单测（§8.9）覆盖，新 boot 也已烧进板子跑通启动链，但"插卡 → sd → sdupdate"这一串仍待有卡时验证（`roadmap.md` 待上板清单）。
+  - **文件长度不必是 512 的整数倍**（v1.11 修）：包长 = 128 B 头 + payload，基本不会对齐 512。
+    `src_read_block()` 文件分支允许末块短读并补 0xFF（只写 `total` 字节，补齐部分不进 Flash）；
+    修之前这里要求"剩余 ≥ 512 B"，表现是文件拷进卡后刷到最后一块报 `read failed at block N`。
+  - **包名必须落成 8.3**：`update.bin` / `UPDATE.BIN` 都会存成短名 `UPDATE  BIN`，能认；
+    但 `update-b.bin` 这种会被 Windows 写成 `UPDATE~1.BIN`，**认不到**（`sd` 里 `root has no file entry`）。
+    要刷 B 槽就用 `sdupdate b`，包名仍叫 `UPDATE.BIN`。
+  - **文件升级待插卡实测**（截至 v1.11）：`sd` 已在实机跑通（认卡 / FAT32 挂载 / 根目录扫描 / 裸块标签），
+    `sdupdate` 的空卡失败路径也已验（`bad package header` 后回落到可用槽，Flash 未动）。
+    真包从卡刷入这一串等用户把 bin 拷进卡后验证（`roadmap.md` 待上板清单）。
 - 蜂鸣器音量软件不可调：只能改硬件（R25 基极电阻/串限流）或把 `BSL_BUZZER_ON_MS` 调短。
 - EEPROM 缺失时退化：只认 A 槽、不回滚、floor 视作未启用，日志会打 `meta: none`。
 - 参考工程把 PH10/11/12 复用成 TIM5_CH1/2/3 做调光；本 bootloader 只做亮/灭，不接 PWM。
