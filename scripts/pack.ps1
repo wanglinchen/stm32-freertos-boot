@@ -17,7 +17,8 @@ param(
     [ValidateSet('a', 'b')][string]$Slot = 'a',
     [ValidateSet('app', 'boot')][string]$Target = 'app',
     [int]$Ver = 1,
-    [int]$BuildId = 0
+    [int]$BuildId = 0,
+    [string]$ToCard              # 可选：打包后直接拷到 <盘符> 根目录并改成卡上要的名字
 )
 $ErrorActionPreference = 'Stop'
 
@@ -85,8 +86,21 @@ Write-Host "[pack] 校验（含验签）:" -ForegroundColor Cyan
 & $Python $Tool $Out --dump
 if ($LASTEXITCODE -ne 0) { throw '打包结果自检失败' }
 
+$CardName = if ($Target -eq 'boot') { 'BOOT.BIN' } else { 'RUNTIME.BIN' }
 if ($Target -eq 'boot') {
     Write-Host "[pack] 输出 $Out ；串口升级: .\scripts\ota-send.ps1 -Port COMx -Target boot" -ForegroundColor Green
+    Write-Host "[pack] 卡上文件名: $CardName（拷到 FAT32 卡根目录，板上敲 sdupdate boot）" -ForegroundColor Green
 } else {
     Write-Host "[pack] 输出 $Out ；写入槽 $Slot : .\scripts\flash.ps1 -Mode $Slot" -ForegroundColor Green
+    Write-Host "[pack] 卡上文件名: $CardName（拷到 FAT32 卡根目录，板上敲 sdupdate $Slot）" -ForegroundColor Green
+}
+
+if ($ToCard) {
+    $drive = $ToCard.TrimEnd('\')
+    if ($drive -match '^[A-Za-z]:$') { $drive = $drive + '\' }
+    if (-not (Test-Path -LiteralPath $drive)) { throw "找不到盘符：$ToCard（先确认卡已挂载，如 E:\）" }
+    $dest = Join-Path $drive $CardName
+    Copy-Item -LiteralPath $Out -Destination $dest -Force
+    $n = (Get-Item -LiteralPath $dest).Length
+    Write-Host ("[pack] 已拷到 {0}（{1} B）——拔卡插板，复位后敲 sd 确认" -f $dest, $n) -ForegroundColor Green
 }

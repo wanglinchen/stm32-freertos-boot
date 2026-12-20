@@ -88,7 +88,7 @@ if ($end -gt $d.Size) { Fail "包比磁盘剩余空间大（需要 $needBytes B�
 # 落点不能撞到任何一个分区：撞了就会把 FAT32 的 BPB/目录一起覆盖掉
 foreach ($pt in (Get-Partition -DiskNumber $Disk -ErrorAction SilentlyContinue)) {
     if (($pt.Offset -lt $end) -and (($pt.Offset + $pt.Size) -gt $offset)) {
-        $msg = "落点 LBA {0} 撞到分区 {1}（分区起始 LBA {2}）：继续写会覆盖文件系统，已拒绝。改用文件方式（把 UPDATE.BIN 拷进根目录）或换 -Lba" -f `
+        $msg = "落点 LBA {0} 撞到分区 {1}（分区起始 LBA {2}）：继续写会覆盖文件系统，已拒绝。改用文件方式（把 RUNTIME.BIN 拷进根目录）或换 -Lba" -f `
             $Lba, $pt.PartitionNumber, [int]($pt.Offset / $BlockSize)
         Fail $msg
     }

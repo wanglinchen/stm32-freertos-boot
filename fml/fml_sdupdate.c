@@ -24,7 +24,16 @@ static uint8_t s_blk[BSL_SD_BLOCK_BYTES] __attribute__((aligned(4)));
  */
 static uint8_t          s_use_file;
 static uint32_t         s_src_bytes;        /* 文件模式下文件长度 */
-static char             s_src_label[20];    /* 日志/CLI 用："UPDATE.BIN" 或 "LBA 1024" */
+static char             s_src_label[20];    /* 日志/CLI 用："RUNTIME.BIN" 或 "LBA 1024" */
+
+/* 卡上包文件名（FAT32 根目录，8.3 大写）：
+ *   RUNTIME.BIN —— app 整包，写 A/B 槽（sdupdate a|b）
+ *   BOOT.BIN    —— boot 整包，写 64 KB 暂存区（sdupdate boot）
+ *   UPDATE.BIN  —— v1.7~v1.11 的旧名，只作为 app 的备选继续接受，老卡不必改名。
+ * 写成数组而不是字符串字面量：长度必须正好 11，字面量进数组 GCC 会报 stringop-overread。 */
+static const char k_name_runtime[11] = { 'R','U','N','T','I','M','E',' ','B','I','N' };
+static const char k_name_boot[11]    = { 'B','O','O','T',' ',' ',' ',' ','B','I','N' };
+static const char k_name_legacy[11]  = { 'U','P','D','A','T','E',' ',' ','B','I','N' };
 static fml_fat_t        s_fs;
 static fml_fat_file_t   s_file;
 
@@ -366,9 +375,6 @@ static int stream_package(uint32_t dst, uint32_t dst_size,
 
 int fml_sd_info(fml_sd_info_t *out)
 {
-    static const char k_app[11]  = { 'U','P','D','A','T','E',' ',' ','B','I','N' };
-    static const char k_boot[11] = { 'B','O','O','T',' ',' ',' ',' ','B','I','N' };
-
     if (out == 0) {
         return FML_SD_ERR_HDR;
     }
@@ -383,7 +389,7 @@ int fml_sd_info(fml_sd_info_t *out)
     out->crc32 = 0U;
     out->build_id = 0U;
 
-    if (src_begin(k_app, k_boot) != FML_SD_OK) {
+    if (src_begin(k_name_runtime, k_name_legacy) != FML_SD_OK) {
         return FML_SD_ERR_NOCARD;
     }
     out->present = 1U;
@@ -411,9 +417,6 @@ const char *fml_sd_source_name(void)
 
 int fml_sd_update_slot(uint8_t slot, fml_sd_progress_t progress)
 {
-    static const char k_app[11]  = { 'U','P','D','A','T','E',' ',' ','B','I','N' };
-    static const char k_boot[11] = { 'B','O','O','T',' ',' ',' ',' ','B','I','N' };
-
     const fml_slot_t *s = fml_slot_get(slot);
 
     if (s == 0) {
@@ -428,14 +431,11 @@ int fml_sd_update_slot(uint8_t slot, fml_sd_progress_t progress)
 
     return stream_package(s->base, s->size, s->first_sector, s->last_sector,
                           s->base + FML_IMG_HDR_SIZE, s->base + s->size,
-                          0, k_app, k_boot, progress, 0);
+                          0, k_name_runtime, k_name_legacy, progress, 0);
 }
 
 int fml_sd_update_boot(fml_sd_progress_t progress)
 {
-    static const char k_boot[11] = { 'B','O','O','T',' ',' ',' ',' ','B','I','N' };
-    static const char k_app[11]  = { 'U','P','D','A','T','E',' ',' ','B','I','N' };
-
     bsl_uart_puts("[sd] target boot stage @");
     bsl_uart_puthex(FML_BOOT_STAGE_BASE);
     bsl_uart_puts("\r\n");
@@ -444,7 +444,7 @@ int fml_sd_update_boot(fml_sd_progress_t progress)
     return stream_package(FML_BOOT_STAGE_BASE, FML_BOOT_STAGE_SIZE,
                           FML_BOOT_STAGE_SECTOR_FIRST, FML_BOOT_STAGE_SECTOR_LAST,
                           FML_BOOT_BASE, FML_BOOT_BASE + FML_BOOT_RUN_SIZE,
-                          bsl_flash_wrp_stage_area(), k_boot, k_app, progress, 0);
+                          bsl_flash_wrp_stage_area(), k_name_boot, 0, progress, 0);
 }
 
 const char *fml_sd_strerror(int rc)

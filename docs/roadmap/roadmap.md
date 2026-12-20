@@ -34,7 +34,7 @@
 | **镜像签名（HMAC-SHA256）** | `fml/fml_sha256.c`、`fml/fml_sign.c`、`fml/fml_sign_key.h` | hdr v2；签名覆盖头+payload；未签名镜像默认拒绝 |
 | **boot 自身 OTA** | `fml/fml_bootota.c`、`.ramfunc` 段 | pending 记录 @0xD0；启动闸门 → RAM 拷贝器搬 S4 → S0-S3 |
 | **升级口可切 USART3** | `bsl/bsl_board.h`、`scripts/build.ps1 -Uart 3` | 单点开关 `BSL_LOG_UART`，日志与升级口永远同路 |
-| **SD 卡升级通道（SDIO 1 位）** | `bsl/bsl_sd.c`、`fml/fml_sdupdate.c`、`fml/fml_fat32.c` | 文件优先（FAT32 根目录 `UPDATE.BIN`/`BOOT.BIN`），回落 LBA 2048 裸块；`sd` / `sdupdate a\|b\|boot`；上电按住 KEY1 自动升级 |
+| **SD 卡升级通道（SDIO 1 位）** | `bsl/bsl_sd.c`、`fml/fml_sdupdate.c`、`fml/fml_fat32.c` | 文件优先（FAT32 根目录 `RUNTIME.BIN`/`BOOT.BIN`），回落 LBA 2048 裸块；`sd` / `sdupdate a\|b\|boot`；上电按住 KEY1 自动升级 |
 | **SDIO 的 PLL48（不改 SYSCLK）** | `bsl/bsl_board.c` 的 `bsl_board_pll48_init()` | 只开 PLL、SW 仍指向 HSI，串口/超时/SysTick 一行不动 |
 
 ## 2. 未实现
@@ -67,8 +67,8 @@
 | **验签拒绝路径** | 用 `mkupdate.py --unsigned` 打一个包 → 板上应收 `unsigned image (-8)`；改一个字节 → `signature mismatch (-9)` |
 | **boot 自更新** | `pack.ps1 -Target boot` → `ota-send.ps1 -Target boot` → 复位后跑 RAM 拷贝器，`nm`/日志确认落在 `0x200xxxxx`；再测"擦到一半拔电"（会变砖，需 SWD 恢复，仅做一次） |
 | **USART3 变体** | `build.ps1 -Uart 3` 构建后接 PC10/PC11，确认日志与升级都能走通（SD 卡 1 位模式不占这两根脚，可同时用） |
-| **SD 卡认卡与读块（v1.6/v1.7）** | 插一张 FAT32 卡 → 恢复模式 `sd`，确认 `card : sdhc/sdxc blocks=..` 且 `source : file UPDATE.BIN ..`；拔卡应报 `absent` |
-| **SD 卡升级（v1.7 文件模式）** | 把 `update.bin` 改名 `UPDATE.BIN` 拷进 FAT32 卡根目录 → `sdupdate b` → 观察 `from UPDATE.BIN`、`[sd] ` 进度、`done, rebooting into slot B`；再测坏包（改一个字节）应停在 `crc/signature mismatch` 且不动 Flash；再把 `BOOT.BIN` 敲成 `sdupdate a`，应在擦除前报 `outside target` |
+| **SD 卡认卡与读块（v1.6/v1.7）** | 插一张 FAT32 卡 → 恢复模式 `sd`，确认 `card : sdhc/sdxc blocks=..` 且 `source : file RUNTIME.BIN ..`；拔卡应报 `absent` |
+| **SD 卡升级（v1.7 文件模式）** | 把 `update.bin` 改名 `RUNTIME.BIN` 拷进 FAT32 卡根目录 → `sdupdate b` → 观察 `from RUNTIME.BIN`、`[sd] ` 进度、`done, rebooting into slot B`；再测坏包（改一个字节）应停在 `crc/signature mismatch` 且不动 Flash；再把 `BOOT.BIN` 敲成 `sdupdate a`，应在擦除前报 `outside target` |
 | **KEY1 自动升级（v1.6）** | 插好卡、按住 KEY1 上电 → 应打印 `KEY1 held: sd card upgrade` 并写非生效槽；不按键上电**不应**触发 |
 | **SD 卡 + USART3 共存** | `-Uart 3` 变体插卡跑一次 `sdupdate`，确认日志不断流（1 位模式只占 D0） |
 | **USB 枚举（v1.8）** | 把 J83 插到 PC → 上电 400 ms 内发 `R` → `usbup a`，设备管理器应出现 `0483:5740` 的 COM 口（`usbser.sys` 自带驱动） |
@@ -78,7 +78,7 @@
 **当前阻塞**：本机 OpenOCD 报 `unable to find a matching CMSIS-DAP device`，FireDAP-Pro 未连接或目标板未上电，所有上板项都停在“代码就绪、未验证”。
 已完成的静态实证：两路 UART 变体 0 error 0 warning、两个包 `--dump` 自检通过、`check_parity.py` 通过、`verify_sha.py` 对拍通过。
 **SD 卡通道额外缺口**：新 boot（26076 B，含 FAT32）已上板跑通启动链，但 `bsl_sd` 的认卡 + 文件升级还没插卡跑过一次——
-一旦认卡失败，先看 `sd` 命令报什么（`absent` = 根本没应答，`source : raw block` = 卡不是 FAT32 或没找到 `UPDATE.BIN`，`bad package header` = 找到包但头部非法）。
+一旦认卡失败，先看 `sd` 命令报什么（`absent` = 根本没应答，`source : raw block` = 卡不是 FAT32 或没找到 `RUNTIME.BIN`，`bad package header` = 找到包但头部非法）。
 
 ## 4. 建议顺序
 

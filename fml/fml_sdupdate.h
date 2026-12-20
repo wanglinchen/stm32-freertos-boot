@@ -9,7 +9,7 @@
  * 所以 CRC32、HMAC-SHA256 验签、Reset 向量范围检查、防降级下限全部自动继承。
  *
  * 两种包来源，运行期自动选：
- *   1) 文件优先：卡是 FAT32、根目录里有 8.3 名 `UPDATE.BIN`（app 包）
+ *   1) 文件优先：卡是 FAT32、根目录里有 8.3 名 `RUNTIME.BIN`（app 包）
  *      或 `BOOT.BIN`（boot 包）→ 按文件读。用户在电脑上直接拖进去即可。
  *      只读、只认根目录、只认 8.3 名（长文件名 / exFAT / 子目录都不支持）。
  *   2) 裸块回退：卡不是 FAT32 或没有上述文件 → 退回从第 FML_SD_PKG_LBA 块
@@ -78,7 +78,7 @@ int fml_sd_info(fml_sd_info_t *out);
 int fml_sd_diag(void);
 
 
-/** 最近一次认定到的来源名（"UPDATE.BIN" / "LBA 1024"），失败时给上一条。 */
+/** 最近一次认定到的来源名（"RUNTIME.BIN" / "LBA 1024"），失败时给上一条。 */
 const char *fml_sd_source_name(void);
 
 /**

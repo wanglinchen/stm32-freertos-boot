@@ -79,7 +79,7 @@
 | R-OTA-14 | 镜像必须验签（`FML_SIGN_REQUIRE=1`）：未签名 / 验签失败都算整体校验失败，走 R-OTA-11 的中止路径 |
 | R-OTA-15 | **boot 包走独立目标**：触发字符 `B`（或恢复模式 `bootup`），目标固定为暂存区 S4，向量表校验范围为运行区 `[0x08000000, 0x08010000)`；收完置 pending 后复位，由启动闸门搬运 |
 | R-OTA-16 | **升级口可切换**：`build.ps1 -Uart 1|3` 选择 USART1 / USART3，日志与升级口必须同一路；切换只改 `bsl_board.h` 的 `BSL_LOG_UART` |
-| R-OTA-17 | **SD 卡是第二条升级通道**：优先按文件取包（卡为 FAT32 时读根目录 8.3 名 `UPDATE.BIN` / `BOOT.BIN`，只读、不认 LFN/exFAT/子目录），不成立则回落到固定块号（`FML_SD_PKG_LBA`，默认 2048）的裸块；`sdupdate a\|b\|boot` 或上电按住 KEY1 触发 |
+| R-OTA-17 | **SD 卡是第二条升级通道**：优先按文件取包（卡为 FAT32 时读根目录 8.3 名 `RUNTIME.BIN` / `BOOT.BIN`，只读、不认 LFN/exFAT/子目录），不成立则回落到固定块号（`FML_SD_PKG_LBA`，默认 2048）的裸块；`sdupdate a\|b\|boot` 或上电按住 KEY1 触发 |
 | R-OTA-18 | **各通道共用同一套校验**：CRC32 + HMAC-SHA256 验签 + Reset 落点 + 防降级 floor，结论必须一致；不允许任何通道自带一套"宽松校验" |
 | R-OTA-19 | **SD 通道的落盘顺序与不动 Flash 的边界**：先整段擦完再逐块"读卡→写 Flash"；包头非法 / 包过大 / 低于 floor / 目标被 WRP 时不得动 Flash |
 | R-OTA-20 | **USB 是第三条升级通道**（v1.5）：恢复模式 `usbup a\|b\|boot` 起 CDC-ACM 虚拟串口（OTG_HS + 片内全速 PHY，PB14/PB15），复用 YMODEM 协议与同一套校验；USB 与 SD 的 48 MHz 同源互斥，必须二选一；内核对齐：日志仍走串口，USB 链路只承载协议字节 |
@@ -256,7 +256,7 @@
 | 硬件 | 板载 J28 走片内 SDIO：CLK=PC12、CMD=PD2、D0=PC8（D1=PC9 闲置）；**D2/D3 与 USART3 同脚（PC10/PC11），故只跑 1 位模式**——1 位下 SD 与 USART3 可共存，不再互斥 |
 | 时钟 | SDIO 需要 48 MHz，而 boot 主频是 HSI 16 MHz：`bsl_board_pll48_init()` 只开 PLL（M=16/N=192/P=2/Q=4 → VCO 192 MHz、Q 出 48 MHz），**不改 SW 切换**，故 SysTick / 串口分频 / YMODEM 超时常数一律不动 |
 | 驱动 | `bsl/bsl_sd.{h,c}`（约 350 行，寄存器级）：CMD0→CMD8→CMD55/ACMD41→CMD2→CMD3→CMD9→CMD7，(SDSC) CMD16；认卡 400 kHz、数据 12 MHz；单块 CMD17 + FIFO 轮询（不用 CMD18/CMD12，也不用 DMA）；µs 延时走 DWT CYCCNT |
-| 包位置 | 裸块回退：`FML_SD_PKG_LBA`（默认 2048，即 1 MB 偏移）之后的连续块；文件模式（v1.4 增补）：FAT32 根目录的 `UPDATE.BIN` / `BOOT.BIN`。两者内容都是 `pack.ps1` 打出的同一个整包 |
+| 包位置 | 裸块回退：`FML_SD_PKG_LBA`（默认 2048，即 1 MB 偏移）之后的连续块；文件模式（v1.4 增补）：FAT32 根目录的 `RUNTIME.BIN` / `BOOT.BIN`。两者内容都是 `pack.ps1` 打出的同一个整包 |
 | 写卡方式 | 产线/现场：`dd if=update.bin of=\\.\PhysicalDriveN bs=512 seek=2048 conv=notrunc`（Windows 用管理员 PowerShell + `Get-Disk` 确认盘号）；或 `boot\scripts\sdcard.ps1` |
 | 流程 | 读首块取头 → 校验 magic/hdr_ver/size/不越卡尾 → 比 floor（低则 -9）→ WRP 检查 → PVD → **整段擦完** → 逐块"读卡→写 Flash" → `fml_image_check_vec()` 回读做 CRC32+HMAC+Reset 检查 → 写元数据 |
 | 为什么先擦完再读 | 一次扇区擦除耗时 1~2 s，期间取指与 SDIO 中断都无法推进；边擦边读会打乱卡的多块节奏。先擦后读只用一份 512 B 缓冲 |
@@ -274,10 +274,10 @@
 | 动机 | 裸块写法要求现场用 `dd`/产线工具按块写，一线维护没有这个条件；改成"包拷进卡根目录"后，任何一台电脑都能发版 |
 | 解析器 | `fml/fml_fat32.{h,c}`（只读）：MBR 分区表 → BPB（校验 `bps==512`、`spc` 为 2 的幂、`root_ents==0`、`fat_sz16==0`、`fat_sz32>0`）→ 根目录扫 8.3 名 → 簇链 → 按块读出；先试"整盘即 FAT32"，再试分区表第一个 FAT32 分区 |
 | 不做什么 | 不写、不建目录、不认长文件名（LFN 辅助项直接跳过）、不进子目录、不认 exFAT。理由：现场只需要"放包"，其余能力换不来收益却要 2~3 KB |
-| 文件名约定 | app 包 `UPDATE.BIN`、boot 包 `BOOT.BIN`（根目录，8.3 名，大小写不敏感）。`sdupdate a\|b` 优先 `UPDATE.BIN`，`sdupdate boot` 优先 `BOOT.BIN`，找不到再互相退让，都没有才回落 LBA 2048 裸块 |
+| 文件名约定 | app 包 `RUNTIME.BIN`、boot 包 `BOOT.BIN`（根目录，8.3 名，大小写不敏感）。`sdupdate a\|b` 优先 `RUNTIME.BIN`，`sdupdate boot` 优先 `BOOT.BIN`，找不到再互相退让，都没有才回落 LBA 2048 裸块 |
 | 新增的安全检查 | **先核 Reset 向量再擦**：从包头后的 payload 前 4 字节取 Reset，必须落在目标区。专门挡"把 `BOOT.BIN` 敲成 `sdupdate a`"——擦除不可逆，必须在擦之前拦下 |
 | 错误隔离 | 文件长度小于包头声明的总长 → `bad package header`；簇链断 → `cluster chain corrupt`；越界读一律报错，绝不返回"截断但成功"的数据 |
-| 诊断 | `sd` 命令新增一行 `source : file UPDATE.BIN 24572 B` 或 `source : raw block LBA 2048`，现场一眼看出用的是哪条路 |
+| 诊断 | `sd` 命令新增一行 `source : file RUNTIME.BIN 24572 B` 或 `source : raw block LBA 2048`，现场一眼看出用的是哪条路 |
 | 体积 | `fml_fat32.c` 约 2.1 KB `text` + 1.1 KB `.bss`（两块 512 B 缓冲）；boot 从 23884 B 涨到 **26076 B（79.6%）**，余 **6.5 KB** |
 | 验证 | host 侧真镜像单测（`boot/tests/fat32_host/`，MBR 盘 / 超级软盘 / LFN / 断链 / 非 FAT / 对齐与越界全过，读回字节与 python 期望 sha256 一致）；新 `boot.bin` 已烧板跑通完整启动链；**插卡实测未做** |
 | 过程中查出的两个真缺陷 | ①`chain_at` 顺序读缓存的步数写成 `i = idx`，每簇返回上一簇（长度对、内容全错）；②`name_eq` 只折叠卡上那侧的大小写，调用方传小写就找不到文件。两者都只有跑测试才会现形，详见 `bootloader.md` §8.9 |
