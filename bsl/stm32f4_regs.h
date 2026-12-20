@@ -262,6 +262,7 @@ typedef struct {
 #define SDIO_CLKCR_PWRSAV      (1UL << 9)
 #define SDIO_CLKCR_BYPASS      (1UL << 10)
 #define SDIO_CLKCR_WIDBUS_1    (0UL << 11)   /* 1 位：只用 D0 */
+#define SDIO_CLKCR_WIDBUS_4    (1UL << 11)   /* 4 位：D0..D3 */
 #define SDIO_CLKCR_WIDBUS_POS  11U
 #define SDIO_CLKCR_NEGEDGE     (1UL << 13)
 #define SDIO_CLKCR_HWFC_EN     (1UL << 14)
@@ -285,6 +286,10 @@ typedef struct {
 #define SDIO_STA_CMDSENT       (1UL << 7)
 #define SDIO_STA_DATAEND       (1UL << 8)
 #define SDIO_STA_STBITERR      (1UL << 9)
+#define SDIO_STA_DBCKEND       (1UL << 10)   /* 写：数据块 + CRC 状态收完 */
+#define SDIO_STA_TXACT         (1UL << 12)   /* 写：数据通路还在跑 */
+#define SDIO_STA_TXFIFOHE      (1UL << 14)   /* 写：FIFO 空出一半，可以继续塞 */
+#define SDIO_STA_TXDAVL        (1UL << 20)
 #define SDIO_STA_RXDAVL        (1UL << 21)
 
 #define SDIO_ICR_CLEAR_ALL     0x00C007FFUL

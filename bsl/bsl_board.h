@@ -42,33 +42,33 @@
 #define BSL_BUZZER_PERIOD_MS 1000U
 #define BSL_BUZZER_ON_MS     100U
 
-/* --------------------------------------------------------------- 日志串口
- * 默认 USART1：TX = PA9，RX = PA10，115200 8N1（板上 CH340，例：COM6）。
+/* --------------------------------------------------------------- 串口分工
+ * 两根串口各管一件事，不再用一个编译开关把两者绑在一起：
  *
- * 可切到 USART3（PC10/PC11，AF7），供"USART1 被占用/板子只引出 USART3"的机型用：
- *   .\scripts\build.ps1 -Uart 3          编译期切换，不需要改代码
+ *   控制台 / 日志  USART1  PA9(TX)/PA10(RX)  AF7  115200 8N1  板上 CH340（COM6）
+ *                 只输出日志、只用来敲命令（shell/echo）。**不承载升级数据**。
+ *   升级数据口     USART3  PC10(TX)/PC11(RX) AF7  115200 8N1  板上 FTDI（COM5）
+ *                 YMODEM 整包、SD 预置包等"升级字节流"全走这里。
+ *
+ * 这样做的理由：调试时人盯着日志口，升级时数据流会把日志挤爆；分成两根口，
+ * 日志始终干净，升级口可以独立复位/重连而不影响观察。
+ *
  * 注意：PC10/PC11 是 SDIO 的 D2/D3。本板 SD 卡走 **1 位模式**（只用 D0），
  * 所以 USART3 与 SD 卡同时可用；只有把 SD 改成 4 位模式时才会撞车。
  */
-#ifndef BSL_LOG_UART
-#define BSL_LOG_UART        1              /* 1 = USART1，3 = USART3 */
-#endif
-
-#if BSL_LOG_UART == 3
-#define BSL_LOG_USART       USART3
-#define BSL_LOG_GPIO        GPIOC
-#define BSL_LOG_TX_PIN      10U
-#define BSL_LOG_RX_PIN      11U
-#define BSL_LOG_AF          7U
-#else
 #define BSL_LOG_USART       USART1
 #define BSL_LOG_GPIO        GPIOA
 #define BSL_LOG_TX_PIN      9U
 #define BSL_LOG_RX_PIN      10U
 #define BSL_LOG_AF          7U
-#endif
-
 #define BSL_LOG_BAUD        115200U
+
+#define BSL_UP_USART        USART3
+#define BSL_UP_GPIO         GPIOC
+#define BSL_UP_TX_PIN       10U
+#define BSL_UP_RX_PIN       11U
+#define BSL_UP_AF           7U
+#define BSL_UP_BAUD         115200U
 
 /** 系统主频：HSI 16 MHz，不依赖外部晶振。 */
 #define BSL_SYSCLK_HZ       16000000UL

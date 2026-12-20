@@ -87,31 +87,35 @@ static void report_protection(void)
 
 /* ---------------------------------------------------------------- 触发窗口
  * 1 s 蓝灯展示（尾部 400 ms 可按键）+ 上电按住 KEY1 走 SD 升级。
- * 'Y' / 'B' / 'R' 的处理全部转交通道模块，这里只做路由。
+ *
+ * 两根口分工（见 bsl_board.h "串口分工"）：
+ *   升级口 USART3：'Y' = app 整包 OTA，'B' = boot 自更新
+ *   控制台 USART1：'R' = 恢复命令行（只是进 shell，不搬升级数据）
+ * 两个口每轮各探 2 ms，400 ms 内两个都能撞上，谁也不挤谁。
  */
 static void input_window(void)
 {
     bsl_uart_puts("[boot] run\r\n");
-    bsl_uart_puts("[boot] 400ms window: Y=ota  B=boot-ota  R=recovery shell\r\n");
+    bsl_uart_puts("[boot] 400ms window: up(USART3) Y=ota B=boot-ota | con(USART1) R=recovery\r\n");
     boot_ind_blink(FML_BOOT_BLINK_MS);
 
-    /* 展示窗口结束就开始等，超时就用剩余时间做一次阻塞读，不额外空转 */
+    /* 展示窗口结束就开始等，超时就用剩余时间做阻塞读，不额外空转 */
     const uint32_t start = bsl_time_ms();
     for (;;) {
         const uint32_t elapsed = bsl_time_ms() - start;
         if (elapsed >= FML_OTA_TRIGGER_MS) {
             break;
         }
-        const int c = bsl_uart_getc(FML_OTA_TRIGGER_MS - elapsed);
-        if (c < 0) {
-            break;
-        }
-        if ((c == (int)'Y') || (c == (int)'y')) {
+
+        const int u = bsl_uart_up_getc(2U);
+        if ((u == (int)'Y') || (u == (int)'y')) {
             boot_update_slot_uart_auto();
         }
-        if ((c == (int)'B') || (c == (int)'b')) {
+        if ((u == (int)'B') || (u == (int)'b')) {
             boot_update_boot_uart();
         }
+
+        const int c = bsl_uart_getc(2U);
         /* 'R'：主动进恢复命令行。没有它，两槽都健康时 usbup / sdupdate / sig
          * 这些命令就只在"已经砖了"的时候才用得上。 */
         if ((c == (int)'R') || (c == (int)'r')) {

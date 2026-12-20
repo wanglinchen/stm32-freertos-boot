@@ -14,7 +14,7 @@
  *      只读、只认根目录、只认 8.3 名（长文件名 / exFAT / 子目录都不支持）。
  *   2) 裸块回退：卡不是 FAT32 或没有上述文件 → 退回从第 FML_SD_PKG_LBA 块
  *      起读整包（老的产线写法）：
- *        dd if=update.bin of=\\.\X: bs=512 seek=2048 conv=notrunc
+ *        dd if=update.bin of=\\.\X: bs=512 seek=1024 conv=notrunc
  *   两条路的包头、体积、目标区、验签规则完全一致，日志会打出用的是哪个来源。
  */
 #ifndef FML_SD_UPDATE_H
@@ -22,9 +22,17 @@
 
 #include <stdint.h>
 
-/** 卡上整包起始块号（1 MB 偏移，避开 MBR/分区表/早期 FAT 区）；裸块回退用。 */
+/**
+ * 卡上整包起始块号（裸块回退用）。
+ *
+ * 2048 是"很多卡第一个分区正好起步"的位置——往那儿写裸包会把 FAT32 的
+ * BPB 一起覆盖掉，卡就废了。1024 落在 MBR(0) 与首个分区(2048) 之间的
+ * 对齐空洞里，文件系统永远不会碰，写坏不了文件系统。
+ * 代价：手搓的分区表若把分区起始压到 1024 以内（几乎不会），裸块路不可用，
+ * fml_sd_put() 会直接拒写并提示走 FAT32 文件路。
+ */
 #ifndef FML_SD_PKG_LBA
-#define FML_SD_PKG_LBA      2048U
+#define FML_SD_PKG_LBA      1024U
 #endif
 
 /** 包来源（fml_sd_info_t.source）。 */
@@ -65,6 +73,18 @@ typedef struct {
 /** 探测卡与卡上的包；只读，不动 Flash。返回 0（探测本身完成）或负值。 */
 int fml_sd_info(fml_sd_info_t *out);
 
+/**
+ * @brief 诊断：打印 FAT32 挂载结果与根目录里的前几个文件（只读，不动卡）。
+ * @return FML_SD_OK 卡与文件系统都正常；否则为 FML_SD_ERR_xxx / FML_FAT_ERR_xxx
+ */
+int fml_sd_diag(void);
+
+/**
+ * @brief 把串口收下来的整包预置到卡上 FML_SD_PKG_LBA 起的连续块（写卡）。
+ * @note  协议：先收 4 字节小端长度，随后每 512 B 回一个 0x06；末块用 0xFF 补齐。
+ *        写完立刻回读比 CRC。上位机：scripts/sdput.ps1。
+ */
+int fml_sd_put(void);
 /** 最近一次认定到的来源名（"UPDATE.BIN" / "LBA 2048"），失败时给上一条。 */
 const char *fml_sd_source_name(void);
 

@@ -41,6 +41,7 @@ void bsl_board_init(void)
     bsl_buzzer_init();   /* R-HW-6：先把蜂鸣通道钉成静音，之后只允许 boot 异常态发音 */
     bsl_eeprom_init();   /* OTA 元数据 / panic 记录存储，器件不在也不影响启动 */
     bsl_uart_init();
+    bsl_uart_up_init();  /* USART3 升级数据口；与日志口分居两根线，互不抢 */
 }
 
 /* 只开 PLL，不动 SW：SDIO 要 48 MHz，系统仍跑 HSI 16 MHz。

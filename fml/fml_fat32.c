@@ -267,6 +267,81 @@ int fml_fat_open(fml_fat_t *fs, const char name11[11], fml_fat_file_t *out)
     return FML_FAT_ERR_NOFILE;
 }
 
+/* ------------------------------------------------------------ 根目录遍历 */
+
+/** 11 字节 8.3 名 -> "NAME.EXT"，供诊断打印。 */
+static void fmt_83(const uint8_t *ent, char *out)
+{
+    uint32_t n = 0U;
+    for (uint32_t i = 0U; i < 8U; i++) {
+        if (ent[i] != (uint8_t)' ') {
+            out[n++] = (char)ent[i];
+        }
+    }
+    uint32_t e = 8U;
+    while ((e < 11U) && (ent[e] == (uint8_t)' ')) {
+        e++;
+    }
+    if (e < 11U) {
+        out[n++] = '.';
+        for (uint32_t i = e; i < 11U; i++) {
+            out[n++] = (char)ent[i];
+        }
+    }
+    out[n] = '\0';
+}
+
+int fml_fat_list_root(fml_fat_t *fs, fml_fat_list_cb cb, void *ctx, uint32_t max)
+{
+    if ((fs == 0) || (cb == 0) || (fs->read == 0)) {
+        return FML_FAT_ERR_CORRUPT;
+    }
+    if ((fs->root_cluster < 2U) || (fs->root_cluster >= fs->max_cluster)) {
+        return FML_FAT_ERR_CORRUPT;
+    }
+
+    uint32_t found = 0U;
+    uint32_t cluster = fs->root_cluster;
+    for (uint32_t guard = 0U; guard < 2048U; guard++) {
+        const uint32_t base = cluster_lba(fs, cluster);
+        for (uint32_t s = 0U; s < fs->sec_per_clust; s++) {
+            if (fs->read(base + s, s_meta) != 0) {
+                return FML_FAT_ERR_IO;
+            }
+            for (uint32_t k = 0U; k < (FML_FAT_BLOCK_BYTES / 32U); k++) {
+                const uint8_t *e = &s_meta[k * 32U];
+                if (e[0] == 0x00U) {
+                    return (int)found;
+                }
+                if ((e[0] == 0xE5U) || ((e[11] & 0x3FU) == 0x0FU) || ((e[11] & 0x10U) != 0U)) {
+                    continue;
+                }
+                if ((e[11] & 0x08U) != 0U) {
+                    continue;                        /* 卷标 */
+                }
+                char name[16];
+                fmt_83(e, name);
+                cb(name, rd32(&e[28]), ctx);
+                found++;
+                if ((max != 0U) && (found >= max)) {
+                    return (int)found;
+                }
+            }
+        }
+
+        uint32_t n;
+        const int rc = fat_next(fs, cluster, &n);
+        if (rc != FML_FAT_OK) {
+            return rc;
+        }
+        if ((n < 2U) || (n >= FML_FAT_EOC) || (n >= fs->max_cluster)) {
+            break;
+        }
+        cluster = n;
+    }
+    return (int)found;
+}
+
 /* ------------------------------------------------------------ 读 */
 
 int fml_fat_read(fml_fat_t *fs, const fml_fat_file_t *f, uint32_t off, void *buf, uint32_t len)

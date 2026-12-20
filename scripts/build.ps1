@@ -1,13 +1,13 @@
 ﻿# 构建 bootloader（Windows / PowerShell，不依赖 make）
 #
-#   .\scripts\build.ps1              默认升级口 USART1（PA9/PA10）
-#   .\scripts\build.ps1 -Uart 3      升级口切到 USART3（PC10/PC11，与板上 SDIO 复用）
+#   .\scripts\build.ps1
+#
+# 串口分工是固定的，没有编译开关（见 bsl/bsl_board.h "串口分工"）：
+#   USART1 PA9/PA10   控制台/日志，只出日志、只收命令，不搬升级数据
+#   USART3 PC10/PC11  升级数据口，YMODEM 整包 / SD 预置包走这里
 #
 # 产物：build\boot.elf / boot.bin / boot.hex / boot.map
-param(
-    [ValidateSet('1', '3')]
-    [string]$Uart = '1'
-)
+param()
 $ErrorActionPreference = 'Stop'
 
 $BootRoot = Split-Path -Parent $PSScriptRoot
@@ -66,7 +66,6 @@ $Cflags = @(
     '-mcpu=cortex-m4', '-mthumb', '-mfloat-abi=soft'
     '-std=c11', '-Os', '-g3', '-Wall', '-Wextra'
     '-ffunction-sections', '-fdata-sections'
-    "-DBSL_LOG_UART=$Uart"
     "-I$(Join-Path $BootRoot 'apl')"
     "-I$(Join-Path $BootRoot 'bsl')"
     "-I$(Join-Path $BootRoot 'fml')"
@@ -93,7 +92,7 @@ if ($LASTEXITCODE -ne 0) { throw "编译失败（exit $LASTEXITCODE）" }
 
 & $Size $Elf
 $binLen = (Get-Item (Join-Path $BuildDir 'boot.bin')).Length
-Write-Host ("[build] boot.bin = {0} bytes (运行区 S0-S3 64 KB 的 {1:P1}, uart=USART{2})" -f $binLen, ($binLen / 64KB), $Uart)
+Write-Host ("[build] boot.bin = {0} bytes (运行区 S0-S3 64 KB 的 {1:P1}, log=USART1 up=USART3)" -f $binLen, ($binLen / 64KB))
 if ($binLen -gt 64KB) {
     Write-Host "[build] ERROR: boot.bin 超过运行区 64 KB，自更新搬运会截断" -ForegroundColor Red
     throw "boot image too large for run area"

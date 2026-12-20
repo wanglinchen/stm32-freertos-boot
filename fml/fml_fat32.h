@@ -64,4 +64,15 @@ int fml_fat_read(fml_fat_t *fs, const fml_fat_file_t *f, uint32_t off, void *buf
 /** 返回码短说明。 */
 const char *fml_fat_strerror(int rc);
 
+/** 根目录条目回调：name 是格式化好的 "NAME.EXT"，bytes 是文件长度。 */
+typedef void (*fml_fat_list_cb)(const char *name, uint32_t bytes, void *ctx);
+
+/**
+ * @brief 遍历根目录，把普通文件（跳过 LFN/已删除/卷标/子目录）逐个回调出去。
+ * @param max 最多回调多少个（0 = 不限）
+ * @return 回调数量；负值为 FML_FAT_ERR_xxx
+ * @note  只给诊断用，正常取包仍走 fml_fat_open。
+ */
+int fml_fat_list_root(fml_fat_t *fs, fml_fat_list_cb cb, void *ctx, uint32_t max);
+
 #endif /* FML_FAT32_H */

@@ -23,6 +23,8 @@ param(
     [string]$Bin,
     [ValidateSet('app', 'boot')][string]$Target = 'app',
     [int]$Baud = 115200,
+    # 控制台口（日志）：USART1。给了就顺带把日志搬上屏幕，不影响传输。
+    [string]$ConPort = 'COM6',
     [int]$Ver = 0,          # 0 = 从包头读（推荐），>0 = 强制覆盖
     [int]$BuildId = 0,      # 0 = 从包头读
     [int]$TimeoutMs = 15000,
@@ -91,6 +93,23 @@ $sp.Open()
 $sp.DiscardInBuffer()
 $sp.DiscardOutBuffer()
 
+# 日志口（可关）：只读，绝不往里写
+$script:con = $null
+if ($ConPort) {
+    try {
+        $script:con = New-Object System.IO.Ports.SerialPort $ConPort, $Baud, 'None', 8, 'One'
+        $script:con.ReadTimeout = 0
+        $script:con.DtrEnable = $false
+        $script:con.RtsEnable = $false
+        $script:con.Open()
+        $script:con.DiscardInBuffer()
+        Write-Host ("[send] log port {0} attached (USART1)" -f $ConPort) -ForegroundColor Gray
+    } catch {
+        Write-Host ("[send] log port {0} 打不开，只传数据：{1}" -f $ConPort, $_.Exception.Message) -ForegroundColor Yellow
+        $script:con = $null
+    }
+}
+
 # 串口已打开，再用调试器复位：这样 400 ms 窗口里的 'Y'/'B' 一定被本进程收到。
 # 需要 openocd 在 PATH，或用 $env:OPENOCD_BIN / $env:OPENOCD_SCRIPTS 指定。
 if ($ResetVia -eq 'openocd') {
@@ -118,6 +137,25 @@ function Write-Dev([string]$text) {
     Write-Host ("[dev] " + $text.TrimEnd()) -ForegroundColor DarkGray
 }
 
+# 日志在控制台口（USART1），数据在升级口（USART3）。给了 -ConPort 就把日志口
+# 上收到的整行搬进日志/屏幕，否则只看到数据口上的握手字节。
+$script:conLine = New-Object System.Text.StringBuilder
+function Pump-Con {
+    if ($null -eq $script:con) { return }
+    while ($true) {
+        $script:con.ReadTimeout = 0
+        try { $b = $script:con.ReadByte() } catch { $b = -1 }
+        if ($b -lt 0) { return }
+        if ($b -eq 10) {
+            if ($script:conLine.Length -gt 0) { Write-Dev $script:conLine.ToString(); [void]$script:conLine.Clear() }
+        } elseif ($b -eq 13) {
+            # 忽略
+        } elseif ($b -ge 32 -and $b -lt 127) {
+            [void]$script:conLine.Append([char]$b)
+        }
+    }
+}
+
 function Send-Bytes([byte[]]$bytes) {
     $sp.Write($bytes, 0, $bytes.Length)
 }
@@ -127,6 +165,7 @@ function Wait-Ctrl([int]$ms) {
     $deadline = [DateTime]::UtcNow.AddMilliseconds($ms)
     $sb = New-Object System.Text.StringBuilder
     while ([DateTime]::UtcNow -lt $deadline) {
+        Pump-Con
         $b = Read-Byte 200
         if ($b -lt 0) { continue }
         if ($b -in @($ACK, $NAK, $CAN, $CRCCH)) {
@@ -194,7 +233,7 @@ try {
         Write-Host "[send] waiting for 'C' ..." -ForegroundColor Cyan
         $c = Wait-Ctrl 60000
     }
-    if ($c -eq -1) { throw '没等到 boot 的 C：确认串口线接的是本固件选定的升级口（默认 USART1 PA9/PA10，-Uart 3 的构建是 USART3 PC10/PC11）、波特率 115200、板子刚复位' }
+    if ($c -eq -1) { throw '没等到 boot 的 C：确认 -Port 接的是升级口 USART3（PC10/PC11，板上 FTDI = COM5），日志口 USART1 不承载升级数据；波特率 115200、板子刚复位' }
     if ($c -ne $CRCCH) { throw ("期望 'C'(0x43)，收到 0x{0:X2}" -f $c) }
 
     # 2) 块 0：文件名 + 参数（size ver build force）
@@ -248,17 +287,15 @@ try {
     $r = Wait-Ctrl 10000
     if ($r -ne $ACK) { Write-Host ("[send] 空块未 ACK（0x{0:X2}）" -f $r) -ForegroundColor Yellow }
 
-    # 6) 等设备打印校验结果
+    # 6) 等设备打印校验结果（日志口）
     Write-Host '[send] transfer done, waiting for device verify ...' -ForegroundColor Cyan
-    $tail = New-Object System.Text.StringBuilder
-    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $deadline = [DateTime]::UtcNow.AddSeconds(12)
     while ([DateTime]::UtcNow -lt $deadline) {
-        $b = Read-Byte 500
-        if ($b -lt 0) { continue }
-        if ($b -eq 10) { continue }
-        [void]$tail.Append([char]$b)
-        Write-Host ("[dev] " + [char]$b) -NoNewline -ForegroundColor DarkGray
+        Pump-Con
+        $null = Read-Byte 100
     }
+    Pump-Con
+    if ($script:conLine.Length -gt 0) { Write-Dev $script:conLine.ToString(); [void]$script:conLine.Clear() }
     Write-Host ''
     # 只有设备自己说"校验通过"才算成功；否则是"发完了但没人认"，不能报 ok
     $t = $script:devlog.ToString()
@@ -280,4 +317,5 @@ catch {
 finally {
     Start-Sleep -Milliseconds 200
     if ($sp.IsOpen) { $sp.Close() }
+    if ($null -ne $script:con -and $script:con.IsOpen) { $script:con.Close() }
 }
