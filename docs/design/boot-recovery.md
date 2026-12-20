@@ -11,7 +11,7 @@
 >   （删 `copy_ram` / `boot_guard` / pending）、`fml_sdupdate.c`、`bsl_flash.c`、`boot_cli.c`、
 >   `boot_main.c`。
 > - boot 变**两份镜像**：同一源码按 `0x08004080` / `0x08010080` 各链一遍
->   （`stm32f429_boot.ld` / `stm32f429_boot_b.ld`），产 `boot-a.bin` 与 `boot-b.bin`（当前各 29300 B）。
+>   （`stm32f429_boot.ld` / `stm32f429_boot_b.ld`），产 `boot-a.bin` 与 `boot-b.bin`（当前各 29812 B）。
 >   这是本方案里唯一在原型阶段没暴露出来的必要改动：副本在原位执行，
 >   向量表与字面池全是绝对地址，一份 bin 装不进两个副本。
 > - 脚本：`build.ps1 -Slot a|b`、`pack.ps1 -Target boot -Slot a|b`、
@@ -21,7 +21,10 @@
 >   按包内 Reset 落在哪个副本决定写哪一份；**落在当前正在运行的那份会被拒绝**
 >   （`FML_SD_ERR_ACTIVE`），提示换另一份包。这解决"用户不知道该拷 A 还是 B"的问题。
 >
-> 未完成：真机迁移（§8）、八点掉电注入（§10 T3）、`bootloader-features.xlsx` 回写。
+> 已完成：真机迁移（§8）、上板验证 T1/T1b/T3/T5/T6/T7 + boot 自更新 + WRP jumper 档 + 恢复模式
+> CLI + 错副本包拒绝（§10.1）、`bootloader-features.xlsx` 回写。
+> 未完成：T2 连崩三次回退、T4 双副本同时坏 + DFU、八点掉电注入、SD 真卡、
+> USB CDC、PVD 欠压、灯语人眼确认。
 
 ## 1. 为什么现在做不到
 
@@ -68,7 +71,7 @@
 - 跳板必须**独占整个 S0**。不能"跳板占 4 KB、boot A 从 `0x08001000` 起"——
   F4 的擦除单位是整扇区，擦 boot A 会把跳板一起擦掉。
 - `jumper_base+16K == boot_a_base`、`boot_a_base+48K == boot_b_base`、`boot_b_base+64K == slot_a_base`，首尾相接无空洞。
-- boot A 只有 48 KB，是新的硬上限。当前 boot-a.bin 29300 B（28.6 KB），余 19.7 KB；
+- boot A 只有 48 KB，是新的硬上限。当前 boot-a.bin 29812 B（29.1 KB），余 18.8 KB；
   构建时断言 `size(boot-a.bin) ≤ 48K−128`。
 
 boot 副本和 runtime A/B 一样是**带 128 B 头的包**（`mkupdate.py` 格式不变），
@@ -303,8 +306,9 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
 - `python boot\tools\check_parity.py`：五段首尾相接、扇区与地址自洽、EEPROM 记录不重叠不越界、
   boot 槽记录 8 B 页对齐、**两个 .ld 的 ORIGIN/LENGTH 与 `fml_image.h` 一致**。
 - 链接期：`boot-a.bin ≤ 48 KB−128`、`boot-b.bin ≤ 64 KB−128`（超限由 `build.ps1` 判死）。
-- 产物核对：`boot-a.bin` / `boot-b.bin` 各 29300 B（Reset `0x080092A9` / `0x080152A9`，v16）；
-  `boot_update_a.bin` / `boot_update_b.bin` 各 29428 B，`mkupdate --dump` 验签通过。
+- 产物核对：`boot-a.bin` / `boot-b.bin` 各 29812 B（Reset `0x08009385` / `0x08015385`）；
+  `boot_update_a.bin` / `boot_update_b.bin` 各 29940 B，`mkupdate --dump` 验签通过。
+  比初版 29300 B 多 512 B，全部来自 §10.1 第 4 条那个"擦除前判归属"的预检与它的提示文案。
 - 跳板：`jumper/build.ps1 -Real` 收尾自检首 8 字节必须是 `0x20020000` + S0 内的 Thumb Reset。
 
 ### 10.1 上板实测（2026-12-20，野火 F429 挑战者 V2 + CMSIS-DAP）
@@ -320,12 +324,13 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
 | boot 自更新（写非活动副本） | **通过** | 跑在 A 时串口推送 B 包：`target copy B @0x08010000 (active is A)` → `done: v15 crc/sig ok` → `new copy committed, rebooting` → 跳板 `B v15` → `pick B`，**A 全程未被擦** |
 | WRP jumper 档 | **通过** | `protect.ps1 -Action jumper` → 新会话复查 `nWRP[4:0]=0x1E`；此后 `-Mode jumper` 烧 S0 失败（WRPERR），`-Mode boota` 仍成功 |
 | 恢复模式 CLI | **通过** | `bootinfo` 正确显示 active + 两份副本的 v/crc/sig；`sig` 列出四个镜像；`bootclear` 清记录 |
+| T7 拿错副本的包 | **通过** | 跑在 A 上推 A 包：`[ota] reject: package is linked for the RUNNING image (reset 0x08009384), target untouched` → `failed=FML_SD_ERR_ACTIVE (-11)`；跑在 B 上推 B 包同样拒（`reset 0x08015384`）。**两次都是一个扇区都没擦** |
+| 正向回归（正确副本包） | **通过** | 跑在 B 推 A 包：`erasing A`（首块判归属之后才擦）→ `done: v19 payload=29812 crc=0xE2FA2215 sig=ok` → `copy A v19 ready` → 切记录 → 复位 `rec slot=A` → `pick A reason=1` |
 | T4 双副本失效 | 未测 | 需同时破坏 A、B 并确认停机 + BOOT0 DFU 可救 |
 | T2 连续三次失败 | 未测 | 需要一个上来就 HardFault 的副本 |
-| T7 拿错副本的包 | 未测 | 需跑在 A 上喂 A 的包验证 `FML_SD_ERR_ACTIVE (-11)` |
 | 八点掉电注入 | 未测 | 需继电器/手动切电；已用"擦扇区挖洞"近似覆盖第 1、2、5 点的介质状态 |
 
-**上板过程中新发现并修掉的两个缺陷**（都很致命，静态检查发现不了）：
+**上板过程中新发现并修掉的四个缺陷**（都很致命，静态检查发现不了）：
 
 1. 跳板正式版**没有向量表**：`stm32f429_jumper.ld` 里没有 `.isr_vector` 段，`main.c` 也没定义向量数组，
    `-Real` 的产物首 8 字节是 `reset_handler` 的指令。这样的镜像烧进 S0，复位时 CPU 把代码字节当栈顶，
@@ -334,15 +339,27 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
    板子停在跳板里。→ `-Real` 现在一律置 `JUMPER_JUMP=1`。
 3. `protect.ps1` **写选项字节没生效**：Tcl 里没清 OPTLOCK(bit0)，`mww OPTCR` 只写进了寄存器镜像，
    同一会话读回"看起来成功"，换新会话就变回 `0x1F`。→ 写前显式清 bit0，写后检查 `FLASH_SR.WRPERR` 与目标 nWRP。
+4. **boot 自身 OTA 先擦后判**（T7 当场踩到）：块 0 里只有文件名和长度，Reset 要到首块数据才出现，
+   而 `fml_ota` 原来在块 0 之后就擦目标副本。于是一个"给正在运行的那份链接的包"会先把**唯一备份副本**
+   擦成灰、再在整包校验里报 `reset out of range`——备份没了，功能却没生效。→ 擦除下移到首块数据到手之后：
+   先按包内 Reset（payload+4，清 Thumb 位）判归属，落在活动副本区间直接拒 `FML_SD_ERR_ACTIVE (-11)`，
+   落在两个区间之外拒 `-8`，两种都**一个字节都不擦**；SD 路径本来就是这个语义，现在三条链路一致。
 
 生产/调试的差异：`build.ps1` 的原型与正式产物**不再共用文件名**（`jumper-ram.bin` / `jumper.bin`），
 `flash.ps1 -Mode migrate` 顺序改为 **副本 B → 跳板 → 副本 A**（见 §8），迁移过程本身掉电安全。
 
 ## 11. 风险与取舍
 
-- **跳板冻结**：S0 开 WRP 后跳板不可改。跳板必须在"开 WRP 之前"用 T1–T4 全跑一遍；
-  一旦量产，跳板 bug 只能 SWD 解除 WRP，而这个动作本身有把选项字节写坏的风险。
-- **boot 上限降到 48 KB**：当前 29300 B，余量 19.7 KB。boot 后续若要加功能（比如更大的
+- **跳板冻结**：S0 开 WRP 后跳板不可改，所以顺序是"先跑通 T1、T1b、T3、T5、T6，再
+  `protect.ps1 -Action jumper` 上锁"——这两步都在 2026-12-20 完成了。剩下的 T2/T4/T7
+  **不需要改跳板一行代码**，在已锁档下就能做：
+  - T2：往 Slot A 烧一个起不来的 runtime，让 boot 的 `btry` 连累三次后回退到 B；
+  - T4：同时擦掉 A、B，确认跳板停机并打印两份副本各自的失败原因（S0 不在破坏范围内，
+    BOOT0 DFU 也只用来救 S1–S4）；
+  - T7：跑在 A 上推一份 A 的包，确认被拒 `FML_SD_ERR_ACTIVE (-11)`。
+  真正必须先 `-Action disable` 的只有"重刷跳板 S0"这一个动作，而这个动作本身有把选项
+  字节写坏的风险，所以量产板不该有这条路径。
+- **boot 上限降到 48 KB**：当前 29812 B，余量 18.8 KB。boot 后续若要加功能（比如更大的
   恢复模式、USB DFU），会先撞这个上限而不是 1 MB 总容量。
 - **产物变多**：`jumper.bin` + `boot-a.bin` + `boot-b.bin`，再加两个包。卡上仍只放一个 `BOOT.BIN`：
   写哪个副本由包内 Reset 决定，落在当前运行的副本会被拒——用户不用记"我现在是 A 还是 B"。

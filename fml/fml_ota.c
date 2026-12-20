@@ -1,6 +1,6 @@
 /**
  * @file    fml_ota.c
- * @brief   YMODEM-1K 会话层：块 0 解析 -> 擦除 -> 写 Flash -> EOT 收尾 -> 整包校验。
+ * @brief   YMODEM-1K 会话层：块 0 解析 -> 收首块判归属 -> 擦除 -> 写 Flash -> EOT 收尾 -> 整包校验。
  *          传输层（链路选择 / CRC16 / 块收发）在 fml_ymodem.c。
  *
  * 为什么接收端在 boot 侧、而不是在 app 侧：
@@ -8,8 +8,9 @@
  *   而且两槽都坏时也必须能收——那种状态下根本没有 app。
  *
  * 实测坑（参考工程踩过，这里逐条规避）：
- *   1. 擦除必须放在发第一个 'C' 之前：擦 4 个扇区要好几秒，放在传输中间会让
- *      上位机超时重发。
+ *   1. 擦除不能早于"知道包属于谁"：块 0 只有文件名和长度，Reset 要到首块数据才出现。
+ *      先擦再判，错包会先毁掉备份副本，然后在整包校验里报 reset out of range。
+ *      现在擦除落在"上位机等首块 ACK"的窗口里（擦 4 个扇区几百 ms，上位机超时 15 s）。
  *   2. 每块写完立刻 ACK，别等整包——上位机 5 s 内收不到 ACK 就重发。
  *   3. 末块长度按头部给出的 size 截断，不能把 YMODEM 的填充字节写进 Flash，
  *      否则镜像尾部多出 0x1A/0x00，CRC32 对不上。
@@ -115,6 +116,8 @@ int fml_ota_target_from_slot(uint8_t slot, fml_ota_target_t *tgt)
     tgt->last_sector  = s->last_sector;
     tgt->vec_lo       = s->base + FML_IMG_HDR_SIZE;
     tgt->vec_hi       = s->base + s->size;
+    tgt->reject_lo    = 0U;                 /* app 槽不做"错副本"预检 */
+    tgt->reject_hi    = 0U;
     tgt->check_floor  = 1U;                 /* app 槽：收包前按 floor 预检版本 */
     tgt->name         = s->name;
     return 0;
@@ -252,20 +255,11 @@ static int ota_receive_body(const fml_ota_target_t *tgt, fml_ota_progress_t prog
             }
         }
 
-        /* 校验都过了才动 Flash：擦除落在"上位机等块 0 ACK"的窗口里 */
-        bsl_uart_puts("[ota] erasing ");
-        bsl_uart_puts(tgt->name);
-        bsl_uart_puts(" ...\r\n");
-        const int erc = erase_target(tgt);
-        if (erc != 0) {
-            if (erc == -3) {
-                bsl_uart_puts("[ota] abort: VDD below PVD threshold\r\n");
-            } else {
-                bsl_uart_puts("[ota] erase failed\r\n");
-            }
-            return -2;
-        }
-        bsl_uart_puts("[ota] erase done\r\n");
+        /* 这里不再擦除：擦除推迟到"首块数据到手"之后。
+         * 原因：包头 128 B 里没有 Reset，Reset 在整包偏移 0x84，只存在于数据块里。
+         * 若在这里就先擦，一个"给当前运行副本链接的包"会先毁掉另一份副本、再在整包
+         * 校验里报 reset out of range——那时备份已经没了（2026-12-20 上板踩到）。
+         * 现在：收块 0 -> 校验/预检 -> ACK -> 收首块 -> 按 Reset 判归属 -> 擦 -> 写。 */
 
         fml_ymd_send(FML_YMD_ACK);                    /* 只回 ACK，不再补 'C'：多一个字节会让
                                            * 上位机把 'C' 当成"重发本块"，块号错位 */
@@ -276,6 +270,7 @@ static int ota_receive_body(const fml_ota_target_t *tgt, fml_ota_progress_t prog
     uint32_t written = 0U;
     uint8_t  expect  = 1U;
     uint32_t retry   = 0U;
+    int      erased  = 0;
 
     while (written < img_size) {
         const int c = fml_ymd_getc(FML_YMD_START_MS);
@@ -323,6 +318,55 @@ static int ota_receive_body(const fml_ota_target_t *tgt, fml_ota_progress_t prog
         /* 末块按剩余长度截断，绝不把 YMODEM 填充写进 Flash */
         const uint32_t remain = img_size - written;
         const uint32_t n = (blen < remain) ? blen : remain;
+
+        /* 首次动 Flash 前：按首块里的 Reset 判断"这个包到底给谁链接的"。
+         * 1 KB 块必然覆盖整包偏移 0x84；发送端若用 128 B 块，首块覆盖不到，
+         * 这时只能退化成事后校验（老行为），不阻断。 */
+        if (erased == 0) {
+            if ((written == 0U) && (n >= (FML_IMG_HDR_SIZE + 8U))) {
+                /* payload 前 8 B 就是 Cortex-M 的初始 MSP 与 Reset，Reset 在 payload+4
+                 * 即整包偏移 0x84；比区间前先清 Thumb 位，和 fml_image 的判定一致 */
+                const uint8_t *p = &s_pkt[FML_IMG_HDR_SIZE + 4U];
+                const uint32_t reset = ((uint32_t)p[0] |
+                                        ((uint32_t)p[1] << 8) |
+                                        ((uint32_t)p[2] << 16) |
+                                        ((uint32_t)p[3] << 24)) & ~1UL;
+
+                if ((tgt->reject_hi > tgt->reject_lo) &&
+                    (reset >= tgt->reject_lo) && (reset < tgt->reject_hi)) {
+                    bsl_uart_puts("[ota] reject: package is linked for the RUNNING image (reset ");
+                    bsl_uart_puthex(reset);
+                    bsl_uart_puts("), target untouched\r\n");
+                    bsl_uart_puts("[ota] hint: send the other copy's package\r\n");
+                    fml_ymd_send(FML_YMD_CAN);
+                    fml_ymd_send(FML_YMD_CAN);
+                    return -7;
+                }
+                if ((reset < tgt->vec_lo) || (reset >= tgt->vec_hi)) {
+                    bsl_uart_puts("[ota] reject: reset ");
+                    bsl_uart_puthex(reset);
+                    bsl_uart_puts(" fits neither the running nor the target region, target untouched\r\n");
+                    fml_ymd_send(FML_YMD_CAN);
+                    fml_ymd_send(FML_YMD_CAN);
+                    return -8;
+                }
+            }
+
+            bsl_uart_puts("[ota] erasing ");
+            bsl_uart_puts(tgt->name);
+            bsl_uart_puts(" ...\r\n");
+            const int erc = erase_target(tgt);
+            if (erc != 0) {
+                if (erc == -3) {
+                    bsl_uart_puts("[ota] abort: VDD below PVD threshold\r\n");
+                } else {
+                    bsl_uart_puts("[ota] erase failed\r\n");
+                }
+                return -2;
+            }
+            bsl_uart_puts("[ota] erase done\r\n");
+            erased = 1;
+        }
 
         const int wrc = bsl_flash_write(tgt->base + written, s_pkt, n);
         if (wrc != 0) {

@@ -3,7 +3,7 @@
 | 项 | 内容 |
 | --- | --- |
 | 更新日期 | 2026-12-20 |
-| 对应当前实现 | boot **v1.12（已上板验证 2026-12-20）**：跳板 S0 16 KB + boot A 48 KB（S1-S3）+ boot B 64 KB（S4），`boot-a.bin`/`boot-b.bin` 各 29300 B（副本 A 的 59.8%）；日志 USART1 / 升级口 USART3 |
+| 对应当前实现 | boot **v1.12（已上板验证 2026-12-20）**：跳板 S0 16 KB + boot A 48 KB（S1-S3）+ boot B 64 KB（S4），`boot-a.bin`/`boot-b.bin` 各 29812 B（副本 A 的 60.8%）；日志 USART1 / 升级口 USART3 |
 | 用途 | 回答“还差什么、为什么差、下一步做什么”，避免每次重新盘点 |
 | 设计文档 | `docs/design/boot-recovery.md`——跳板 + boot 双副本，代码与脚本已落地（v1.12），静态验证全绿 |
 
@@ -49,7 +49,7 @@
 | — | ~~USB 升级通道（CDC-ACM）~~ | **已实现（v1.8）**：`bsl/bsl_usb.c` 约 2.5 KB，`usbup a\|b\|boot` + 上电窗口 `R` 进 shell；CDC 复用 YMODEM 与同一套校验 | 台架已验证核初始化与失败收摊，**PC 侧枚举 + 整包传输待插线** | — |
 | P3 | 其它升级通道（CAN/网络） | 只剩串口 + SD + USB 三条路 | 现场若连 USB 都没有就只能拆机 | 网络升级应在 runtime 做（见下） |
 | P3 | **无线 OTA（runtime 侧下载 → 写另一槽 → 置 pending）** | boot 侧校验/回滚已齐，runtime 侧 `fml` 还只有 `.gitkeep` | 现场必须人到现场插卡或接线 | 需 WiFi 模组 AT 或 lwIP；写 Flash 的代码必须放 SRAM |
-| P2 | ~~消除 boot 自更新掉电窗口~~ | **已实施并上板验证（v1.12）**：跳板 S0 16 KB + boot A 48 KB + boot B 64 KB；`flash.ps1 -Mode migrate` 一次性迁移成功；boot OTA 写非活动副本、活动副本全程未被擦；擦掉副本头/中段后跳板分别按 magic/crc 回退 | 遗留风险只剩"跳板自身损坏"，S0 已由 WRP `jumper` 档（`nWRP=0x1E`）冻结并实测生效 | 剩余未测：T2 三次失败回退、T4 双副本全坏、T7 拿错副本包、八点掉电注入（见 `docs/design/boot-recovery.md` §10.1） |
+| P2 | ~~消除 boot 自更新掉电窗口~~ | **已实施并上板验证（v1.12）**：跳板 S0 16 KB + boot A 48 KB + boot B 64 KB；`flash.ps1 -Mode migrate` 一次性迁移成功；boot OTA 写非活动副本、活动副本全程未被擦；擦掉副本头/中段后跳板分别按 magic/crc 回退；错副本包在擦除前被拒（`FML_SD_ERR_ACTIVE`） | 遗留风险只剩"跳板自身损坏"，S0 已由 WRP `jumper` 档（`nWRP=0x1E`）冻结并实测生效 | 剩余未测：T2 三次失败回退、T4 双副本全坏、八点掉电注入（见 `docs/design/boot-recovery.md` §10.1） |
 | P3 | 升级包压缩 / 差分升级 | 无 | 大包传输慢 | 需先在 runtime 侧定分区余量 |
 
 ## 3. 验证债（代码写了但没上板）
@@ -83,8 +83,11 @@
 一旦认卡失败，先看 `sd` 命令报什么（`absent` = 根本没应答，`source : raw block` = 卡不是 FAT32 或没找到 `RUNTIME.BIN`，`bad package header` = 找到包但头部非法）。
 
 **v1.12 专项还剩这些没测**：T2（连烧三次失败 → 回退）、T4（两副本同时坏 → 停机 + BOOT0 DFU）、
-T7（拿错副本的包 → `FML_SD_ERR_ACTIVE`）、八点掉电注入（本轮用"擦扇区挖洞"近似覆盖了介质状态）。
-跳板正式版已有向量表（`g_isr_vector`，2858 B），`-Real` 构建与 `flash.ps1` 双重自检。
+八点掉电注入（本轮用"擦扇区挖洞"近似覆盖了介质状态）。T7 已测完并**当场挖出第四个缺陷**：
+boot OTA 原来"块 0 后立刻擦非活动副本"，跑在 A 上推 A 包会先毁掉 B、再报 `reset out of range`；
+现在擦除下移到首块数据之后、按包内 Reset 判归属，错副本包直接拒 `FML_SD_ERR_ACTIVE (-11)` 且
+一个扇区都不擦（串口/USB 与 SD 三链路语义一致）。跳板正式版已有向量表（`g_isr_vector`，2858 B），
+`-Real` 构建与 `flash.ps1` 双重自检；boot 副本 29812 B（A 60.8%、B 45.6%）。
 
 ## 4. 建议顺序
 

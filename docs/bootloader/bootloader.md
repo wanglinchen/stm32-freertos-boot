@@ -232,12 +232,13 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
   （按包内 Reset 自动选，命中正在运行的那份直接拒绝）。
 - **协议传的是"整包"（128 B 头 + payload），boot 不再自己造头**——这是 v1.5 的破坏性变更：
   签名必须由打包端算，boot 现场造头等于把签名作废。旧流程发的裸 bin 与 v1 包一律被拒。
-- 流程（v1.11 调整了顺序）：发 `C` → 收块 0（文件名 + `size ver build [force]`，`size` 是**整包字节数**）→
-  **先校验再动 Flash**（容量、floor 预检，见 §8.4.1）→ 通过才擦目标区 → ACK 块 0 →
+- 流程（v1.11 定顺序，v1.12 把擦除再往后挪一格）：发 `C` → 收块 0（文件名 + `size ver build [force]`，
+  `size` 是**整包字节数**）→ 容量与 floor 预检（§8.4.1）→ ACK 块 0 → **收首块数据、按包内 Reset
+  判归属**（落在正在运行的那份区间就拒 `FML_SD_ERR_ACTIVE`）→ 通过才擦目标区 →
   把收到的字节**从目标区起始地址原样写入**（第 0 块就含 128 B 头）→ EOT 握手 →
   `fml_image_check_vec()` 做 magic/MSP/Reset 范围/CRC32/验签的**整体**校验 → 写元数据 → 软复位。
-  擦除落在"上位机等块 0 的 ACK"窗口里（1~4 s，上位机超时 15 s），比"先擦再握手"多一层保护：
-  版本不合规时**一个扇区都不擦**。
+  两道闸都在擦除之前：版本不合规不擦，包投错副本也不擦（"先擦再报错"会毁掉唯一备份）。
+  擦除落在"上位机等首块 ACK"的窗口里（几百 ms，上位机超时 15 s）。
 - 参数：1024 B 包、单字节 3 s 超时、起始等待 60 s、坏块/乱序最多重发 10 次。
   等块 0 期间**每秒重发一次 `C`**：上位机可能在触发之后才打开串口（那一次 `C` 已丢），
   周期性重发才能接上；同时把"串口刚打开时的线路抖动"（`getc` 立即返回错误）按整体窗口处理，
@@ -573,7 +574,8 @@ v1.10 及以前的 floor 只在**启动选槽**时生效：降级包能一路传
 ```
 发 'C' → 收块 0（size ver build [force]）
         → 容量检查 → floor 预检 ← 不合规：回 CAN，一个扇区都不擦
-        → 擦目标区 → ACK 块 0 → 逐块写 → 整体校验 → 写元数据 → 软复位
+        → ACK 块 0 → 收首块 → 按包内 Reset 判归属 ← 落在运行区：回 CAN，同样不擦
+        → 擦目标区 → 逐块写 → 整体校验 → 写元数据 → 软复位
 ```
 
 - 只对 **app 槽**生效（`fml_ota_target_t.check_floor = 1`，由 `fml_ota_target_from_slot()` 置位）。
@@ -629,8 +631,16 @@ v1.10 及以前的 floor 只在**启动选槽**时生效：降级包能一路传
   校验用 `fml_image_check_vec(base, size, &info, base+128, base+size)`——
   **Reset 必须落在目标副本自己的 payload 区间**（它就在原地执行，不搬家）。
   boot 区被写保护（`protect.ps1 -Action enable/jumper`）时先打印明确提示再返回失败。
+- **擦除前先判归属**（v1.12 上板发现并修的第四个缺陷）：包头 128 B 里没有 Reset，
+  Reset 在整包偏移 `0x84`，只存在于数据块中。原来的顺序"块 0 → 擦 → 收包"会让一个
+  **给正在运行的那份链接的包**先把唯一备份副本擦成灰、再在校验里报 `reset out of range`。
+  现在顺序是"块 0（大小/floor）→ 首块数据 → 按 Reset 判归属 → 擦 → 写"：
+  Reset 落在活动副本区间直接拒 `FML_SD_ERR_ACTIVE (-11)`，落在两个区间之外拒 `-8`，
+  两种都**一个字节都不擦**。1 KB 块必然覆盖 `0x84`；若发送端用 128 B 块，
+  首块覆盖不到，则退化为事后校验（老行为）。
 - SD 路径更聪明：`fml_sd_update_boot()` 先读包头，按 Reset 落在哪个副本决定写哪一份，
   卡上只放一个 `BOOT.BIN`；若包正好是当前运行的副本，返回 `FML_SD_ERR_ACTIVE` 并提示换另一份。
+  串口/USB 现在与它同一套语义。
 - `btry`（回滚计数）：跳板每次跳转前 +1 并落盘，boot 初始化完成即 `fml_bootslot_clear_btry()` 清零；
   连续 3 次没清掉 = 这份副本起不来，跳板换另一份。
 
@@ -799,7 +809,7 @@ cd ..
 剥头只在"要把 payload 单独放到别处"时才需要，v1.12 已经不需要这个动作。
 
 两份 payload 来自同一份源码、按两个基址各链一遍（`stm32f429_boot.ld` / `_b.ld`），
-所以 `boot-a.bin` 与 `boot-b.bin` 尺寸相同（当前 29300 B）但内容不同。
+所以 `boot-a.bin` 与 `boot-b.bin` 尺寸相同（当前 29812 B）但内容不同。
 
 跳板同理有两个产物，但**不能混用**：
 
@@ -835,7 +845,7 @@ python boot\tools\check_parity.py    # 退出码 0=一致；1=差异，会打印
 以及 `mkupdate.py` 的 `HDR_SIZE`/`SIG_OFF` 与 C 侧 `fml_image_hdr_t` 对齐。
 
 当前 boot 体积（v1.12，`-Os`，两份副本同尺寸）：`text 29284 B / data 16 B / bss 7080 B`，
-`boot-a.bin 29300 B` = 副本 A 容量（49024 B）的 **59.8%**，`boot-b.bin` = 副本 B（65408 B）的 44.8%。
+`boot-a.bin 29812 B` = 副本 A 容量（49024 B）的 **60.8%**，`boot-b.bin` = 副本 B（65408 B）的 45.6%。
 比 v1.11 的 28920 B 多 380 B：`fml_sdupdate.c` 的"按包选副本 + 拒绝自身副本"逻辑，
 以及写保护日志的三态分类。
 新增代码没有 `.ramfunc`（搬运器已删）。
@@ -968,7 +978,7 @@ python boot\tools\check_parity.py    # 退出码 0=一致；1=差异，会打印
 | 文件 | 职责 | 对外符号 |
 | --- | --- | --- |
 | `fml/fml_ymodem.c` | 链路选择（串口 / USB CDC）、带超时读写、flush、XMODEM CRC16、块收发与抗错位 | `fml_ymd_*` |
-| `fml/fml_ota.c` | 会话层：块 0（文件名 + `size ver build`）→ 擦目标 → 逐块写入 → EOT → `fml_image_check_vec` | `fml_ota_*` |
+| `fml/fml_ota.c` | 会话层：块 0（文件名 + `size ver build`）→ 首块判归属（Reset 落错副本就拒，不擦）→ 擦目标 → 逐块写入 → EOT → `fml_image_check_vec` | `fml_ota_*` |
 
 - 常量全部搬到 `fml_ymodem.h`（`FML_YMD_DATA_MAX` / `FML_YMD_BYTE_MS` /
   `FML_YMD_START_MS` / `FML_YMD_RETRY_MAX` 与控制字节），`fml_ota.c` 不再自带一份。

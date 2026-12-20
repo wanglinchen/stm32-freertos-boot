@@ -102,6 +102,8 @@
 | WRP jumper 档 | `protect.ps1 -Action jumper` → 新会话 `-Action query` | `nWRP[4:0]=0x1E`（S0 已保护、A/B 可写）；`-Mode jumper` 烧 S0 报 WRPERR 失败，`-Mode boota` 仍 `Verified OK` |
 | 写保护日志三态 | 复位 | `[boot] wrp: jumper S0 frozen, copies A/B writable`（不再误报 not fully protected） |
 | 恢复模式 | 400 ms 窗口发 `R`，进 shell | `bootinfo` → `active: B (from record, btry=0 seq=23)`、`copy A/B ok v16 crc` 与构建一致；`sig` 列出 app/slot 与 boot 两副本四个签名；`bootclear` → `record cleared, jumper falls back to version` |
+| 错副本包被拒（T7） | 跑在 A 上推 A 包 / 跑在 B 上推 B 包 | `[ota] reject: package is linked for the RUNNING image (reset 0x08009384), target untouched` → `failed=FML_SD_ERR_ACTIVE (-11)`；`jumper` 复查两份副本完好，**一个扇区都没擦** |
+| 正确副本包（回归） | 跑在 B 上推 A 包 | `erasing A` 出现在首块判归属之后 → `done: v19 payload=29812 crc=0xE2FA2215 sig=ok` → `copy A v19 ready` → 切记录 → 复位 `rec slot=A` → `pick A reason=1` |
 
 
 ## 3. 只能人工判定的项（请在板前逐条打勾）
@@ -127,5 +129,11 @@
   开发期回到全可写：`protect.ps1 -Action disable`。
 - `protect.ps1` 写选项字节时必须先清 `OPTCR.OPTLOCK`（bit0），否则 `mww` 只改寄存器镜像：
   同一会话读回"成功"，换新会话就从 flash 重载成旧值。脚本已修，并在写后检查 `FLASH_SR.WRPERR`。
+- **D-4（v1.12 上板新发现）boot 自身 OTA 先擦后判，错包会毁掉唯一备份副本**：
+  `fml_ota` 原来在块 0（只有文件名和长度）之后就擦目标副本，而"这个包给谁链接的"要看首块数据里的
+  Reset。于是跑在 A 上推 A 包时，B 先被擦成灰、再在整包校验里报 `reset out of range`——备份没了。
+  → 擦除下移到首块到手之后，按包内 Reset（payload+4、清 Thumb 位）判归属：落在活动副本区间直接拒
+  `FML_SD_ERR_ACTIVE (-11)`，落在两区间之外拒 `-8`，两条都**未擦除**。SD 路径本来就是这个语义。
+  顺带把 `ota-send.ps1` 失败后的日志抓取补齐（原来 CAN 之后直接退出，拒绝原因被截掉）。
 - `ota-send.ps1` 在 boot 升级完成后会读到"空块未 ACK（0xFFFFFFFF）"——设备此时已经在 reboot，
   末尾判定仍为 ok。属告警噪音，不影响结果。

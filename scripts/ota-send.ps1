@@ -312,10 +312,23 @@ try {
 catch {
     Write-Host ("[send] failed: " + $_.Exception.Message) -ForegroundColor Red
     try { Send-Bytes ([byte[]]@($CAN, $CAN)) } catch { }
+    # 失败时把设备日志尾部再打一遍：CAN 之后的拒绝原因往往比握手字节晚到，
+    # 必须把 COM6 里已到但还没读的字节抽出来（Pump-Con），光 sleep 不会读到
+    Start-Sleep -Milliseconds 600
+    try { Pump-Con } catch { }
+    $tail = $script:devlog.ToString()
+    if ($tail.Length -gt 0) {
+        Write-Host '--- 设备日志尾部 ---' -ForegroundColor DarkGray
+        ($tail -split "`n" | Select-Object -Last 10) | ForEach-Object {
+            if ($_.Trim().Length -gt 0) { Write-Host ('[dev] ' + $_.TrimEnd()) -ForegroundColor DarkGray }
+        }
+    }
     exit 1
 }
 finally {
-    Start-Sleep -Milliseconds 200
+    # 设备在 CAN 之后还会补打一行拒绝原因（比如 -11 错副本），串口日志比 YMODEM 慢半拍，
+    # 收太早会把关键证据截掉
+    Start-Sleep -Milliseconds 800
     if ($sp.IsOpen) { $sp.Close() }
     if ($null -ne $script:con -and $script:con.IsOpen) { $script:con.Close() }
 }

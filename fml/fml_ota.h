@@ -30,6 +30,13 @@ typedef void (*fml_ota_progress_t)(uint32_t done, uint32_t total);
     uint32_t vec_lo;      /* Reset 允许范围 [vec_lo, vec_hi) */
     uint32_t vec_hi;
     /**
+     * 拒绝区间：Reset 落在 [reject_lo, reject_hi) 说明这个包是给**当前正在运行的
+     * 那份镜像**链接的，收下来只会毁掉另一份。两者相等（0/0）= 不做这项预检。
+     * boot 副本把它设成活动副本区间；app 槽暂未使用。
+     */
+    uint32_t reject_lo;
+    uint32_t reject_hi;
+    /**
      * 1 = 收包前按 floor 预检版本（app 槽必须为 1）。
      * boot 副本为 0：boot 包和 app 是两套版本号，拿 app 的下限去卡 boot 包会误拒。
      */
@@ -64,7 +71,10 @@ int fml_ota_link(void);
  *         -1 参数错；-2 擦除失败；-3 超时/对端取消；-4 写 Flash 失败；
  *         -5 整包校验失败（含未签名/签名不符）；
  *         -6 版本低于 floor 下限（**未擦除**，目标区原样保留；上位机加 force 可绕过预检，
- *            但 boot 启动时的 floor 判定仍是最终闸门）
+ *            但 boot 启动时的 floor 判定仍是最终闸门）；
+ *         -7 包链接在**当前正在运行的**那份镜像上（Reset 落在 reject 区间，
+ *            在擦除前用首块数据判出，**目标区一个字节都没动**）；
+ *         -8 包的 Reset 既不落在目标区、也不落在运行区（多半拿错了包，同样未擦除）。
  */
 int fml_ota_receive(const fml_ota_target_t *tgt, fml_ota_progress_t progress);
 

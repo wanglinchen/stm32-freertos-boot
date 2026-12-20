@@ -71,10 +71,19 @@ int fml_bootota_receive(fml_ota_progress_t progress)
     tgt.last_sector  = c->last_sector;
     tgt.vec_lo       = c->base + FML_IMG_HDR_SIZE;
     tgt.vec_hi       = c->base + c->size;
+    /* 反向区间：Reset 落在这里说明包是给活动副本链接的，收下来只会毁掉另一份 */
+    const fml_boot_copy_t *act = fml_boot_copy_get((uint8_t)fml_bootota_active_slot());
+    tgt.reject_lo    = (act != 0) ? (act->base + FML_IMG_HDR_SIZE) : 0U;
+    tgt.reject_hi    = (act != 0) ? (act->base + act->size) : 0U;
     tgt.check_floor  = 0U;              /* boot 包不吃 app 的 floor：两套版本号 */
     tgt.name         = c->name;
 
     const int rc = fml_ota_receive(&tgt, progress);
+    if (rc == -7) {
+        /* 与 SD 路径同一个语义：boot 包链接在当前运行的副本上，不能原地写 */
+        bsl_uart_puts("[boot] boot-upgrade: failed=FML_SD_ERR_ACTIVE (-11), both copies untouched\r\n");
+        return -11;
+    }
     if (rc != 0) {
         return rc;
     }
