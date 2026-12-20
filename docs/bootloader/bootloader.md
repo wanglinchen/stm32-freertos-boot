@@ -62,7 +62,7 @@ IWDG 只在故障态启动（软件启动后无法关闭）：boot 正常运行�
 
 **boot 区为什么拆成"运行 + 暂存"**（REQ-BOOT-014）：boot 自身 OTA 必须先把新包写进一个
 **不与运行区同扇区**的地方，再在启动最早期搬过去——边擦边跑会把自己擦掉。代价是运行区上限
-（v1.2 时为省空间曾压到 32 KB；v1.9 扩成 64 KB 运行 + 64 KB 暂存，`boot.bin` **27 148 B（41.4%）**（v1.8 加 USB 通道后从 18.4 KB 涨上来，
+（v1.2 时为省空间曾压到 32 KB；v1.9 扩成 64 KB 运行 + 64 KB 暂存，`boot.bin` **27 516 B（42.0%）**（v1.8 加 USB 通道后从 18.4 KB 涨上来，
 缺陷修正补 200 B，v1.7 的 FAT32 只读解析 +2.1 KB，v1.8 的 USB CDC 再 +4.7 KB；
 同一份源码 `-O2` 要 30 816 B（94%，只剩 1.9 KB），所以 v1.8 起改 `-Os`——boot 没有性能要求，
 余量比几个周期的优化值钱）；`check_parity.py` 会守着"运行区结束地址 == 暂存区起始地址"这条首尾相接的约束。
@@ -806,14 +806,14 @@ S0-S3 后如果不跟着改，擦完前 32 KB 就往下写，S2/S3 里的旧内�
 | 编号 | 缺陷 | 后果 | 修法 |
 | --- | --- | --- | --- |
 | D-1 | `fml_ota.c` 是全仓唯一没调 `bsl_flash_unlock()` 的擦写路径 | `FLASH_CR` 写不进 LOCK 状态，擦除/编程被硬件丢弃，`flash_wait_done()` 也不报错；串口/USB 升级"擦除完成"后槽内容一字未变 | `fml_ota_receive()` 拆成解锁包装 + `ota_receive_body()`，出口统一上锁 |
-| D-2 | `link_flush()` 的 UART 分支写成自调用（应为 `bsl_uart_rx_flush()`） | 进升级即可能死循环，收不到第一包 | 改调 `bsl_uart_rx_flush()` |
-| D-3 | 头部 ACK 后多发一个 `'C'`；`recv_block()` 超时早退留残字节 | 上位机把 `'C'` 当"重发本块"，块号错位，块 2 起永久 NAK，最后 `short image: got 1024 of 24996` | 头部只回 ACK；每条失败路径先 flush；`ota-send.ps1` 块 0 后无 `'C'` 时按 ACK 直接发数据 |
+| D-2 | `link_flush()` 的 UART 分支写成自调用（应为 `bsl_uart_rx_flush()`） | 进升级即可能死循环，收不到第一包 | 改调 `bsl_uart_rx_flush()`（现为 `fml_ymd_flush()`，见 §12.1） |
+| D-3 | 头部 ACK 后多发一个 `'C'`；`recv_block()` 超时早退留残字节 | 上位机把 `'C'` 当"重发本块"，块号错位，块 2 起永久 NAK，最后 `short image: got 1024 of 24996` | 头部只回 ACK；每条失败路径先 flush（现为 `fml_ymd_recv_block()`）；`ota-send.ps1` 块 0 后无 `'C'` 时按 ACK 直接发数据 |
 
 修完的实测（COM6，`update-b.bin` 24996 B）：`[ota] done: v1 payload=24868 crc=0x74793775 sig=ok`
 → `upgrade ok, rebooting` → `meta: slot=B` → 从 B 槽正常起 runtime。
 随后擦空 B 槽复位，`slot B: invalid` → `boot slot A attempt 1/3` → 跑 A，`attempt counter cleared`，
-回滚链同样成立。完整台账见 `reqs/acceptance-ledger.md`。
-
+回滚链同样成立。完整台账见 `reqs/acceptance-ledger.md`。
+
 ## 12. apl 层内部结构（v1.10 重构）
 
 原来 `apl/boot_main.c` 一个文件 726 行，同时管启动顺序、灯语、四条升级通道、
@@ -836,3 +836,26 @@ S0-S3 后如果不跟着改，擦完前 32 KB 就往下写，S2/S3 里的旧内�
 拆分前后行为等价：`text 27452 / boot.bin 27468`（拆分前 27512 / 27528），
 `-Wall -Wextra` 0 告警。上板回归：启动链、`R` 恢复 shell、`faulttest` 到 IWDG 复位、
 串口 YMODEM 升级到 B 槽并跳转，逐项与拆分前日志一致。
+
+### 12.1 fml 层的 YMODEM：传输层与会话层分开（v1.10）
+
+`fml_ota.c` 原来 466 行里混着两件事：字节怎么进出（链路选择、CRC16、块收发）
+和一次升级的完整会话（块 0 解析、擦除、写 Flash、EOT 收尾、整包校验）。
+后者才需要知道槽和镜像头，前者跟"升级"没有半点关系。现在拆成：
+
+| 文件 | 职责 | 对外符号 |
+| --- | --- | --- |
+| `fml/fml_ymodem.c` | 链路选择（串口 / USB CDC）、带超时读写、flush、XMODEM CRC16、块收发与抗错位 | `fml_ymd_*` |
+| `fml/fml_ota.c` | 会话层：块 0（文件名 + `size ver build`）→ 擦目标 → 逐块写入 → EOT → `fml_image_check_vec` | `fml_ota_*` |
+
+- 常量全部搬到 `fml_ymodem.h`（`FML_YMD_DATA_MAX` / `FML_YMD_BYTE_MS` /
+  `FML_YMD_START_MS` / `FML_YMD_RETRY_MAX` 与控制字节），`fml_ota.c` 不再自带一份。
+- `fml_ota_set_link()` / `fml_ota_link()` 保留为转发壳，`boot_update.c` 的调用点不改。
+- 日志仍然只走串口：USB 链路上只有握手字节，混进日志会把上位机解析搞乱——这条约束
+  现在落在 `fml_ymodem.c` 的注释里，因为它才是唯一知道"当前是哪个链路"的地方。
+- 代价是 3 个跨编译单元的调用：`boot.bin` 27468 → 27516 B（42.0%），仍零告警。
+
+上板回归（COM6）：`update.bin` 24932 B → `[ota] done: v9 payload=24804 crc=0xE2861B66 sig=ok`
+→ `upgrade ok, rebooting` → `meta: slot=A` → `boot slot A attempt 1/3` → 起 runtime。
+顺带验到反向保护：把 B 槽镜像误发到 A 槽，`[ota] verify failed after write: reset out of range`
+→ `fallback to slot B`，不会把跑不起来的镜像留在主槽。
