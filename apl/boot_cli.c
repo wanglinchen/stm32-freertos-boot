@@ -583,7 +583,7 @@ int boot_cli_feed(int c)
                 }
                 bsl_uart_puts("  usage: sdupdate a|b|boot\r\n");
             } else if (str_eq(s_line, "faulttest")) {
-                bsl_uart_puts("  fault test: beep 1Hz until watchdog reset\r\n");
+                bsl_uart_puts("  fault test: red 1 Hz + beep until watchdog reset (6 s)\r\n");
                 return BOOT_CLI_ACT_FAULT_TEST;
             } else if (str_eq(s_line, "reboot")) {
                 bsl_uart_puts("  reboot ...\r\n");

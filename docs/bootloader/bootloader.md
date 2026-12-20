@@ -913,7 +913,7 @@ python boot\tools\check_parity.py    # 退出码 0=一致；1=差异，会打印
 
 | 路径 | 触发方式 | 实测输出 |
 | --- | --- | --- |
-| boot 故障态 | `R` 进 shell → `faulttest` | `[boot] fault test: beeping until watchdog reset (6 s)` → 约 6 s 后 → `[boot] reset cause: pin\|iwdg` + `[boot] note: watchdog reset` → 正常选槽、跳 A |
+| boot 故障态 | `R` 进 shell → `faulttest` | `[boot] fault test: beeping until watchdog reset (6 s)`（v1.10 文案；v1.12 起为 `red 1 Hz + beep, until watchdog reset (6 s)`）→ 约 6 s 后 → `[boot] reset cause: pin\|iwdg` + `[boot] note: watchdog reset` → 正常选槽、跳 A。**2026-12-21 打时间戳复测：起算到复位 5.83 s**（此前 IWDG 基准有误、实际 3.70 s，见 §8.2 注） |
 | runtime 故障态 | 调试器把 `s_fault_code` 写 `0xDEADBEEF`（`mww 0x20000068`） | `runtime fault: code=0xdeadbeef, red led 1 Hz, beeping until wdt reset` → 心跳继续打 `FAULT 0xdeadbeef` 约 6 s → `reset cause: pin\|iwdg` → boot 重新跳 A、心跳恢复 `ok` |
 
 要点：IWDG 只在故障态武装且**不再喂**；boot 正常运行路径与跳转前都不碰它，所以
@@ -1048,7 +1048,7 @@ push 一压就变成栈噪声，板子反复以 `runtime fault: code=0x200080a0`
 
 | 项 | 动作 | 板上证据 |
 | --- | --- | --- |
-| boot 侧故障蜂鸣到 IWDG | CLI `faulttest` | `fault test: beeping until watchdog reset (6 s)` → `reset cause: pin\|iwdg` |
+| boot 侧故障蜂鸣到 IWDG | CLI `faulttest` | `fault test: beeping until watchdog reset (6 s)`（v1.12 起文案为 `red 1 Hz + beep, …`）→ `reset cause: pin\|iwdg`；2026-12-21 复测 5.83 s |
 | runtime 故障灯语 + 蜂鸣 | 写 `0x1000FFF4=0xFA000001` | `runtime fault: code=0xfa000001, red led 1 Hz, beeping until wdt reset` → `pin\|iwdg` |
 | panic 记录落盘 | 写 `0x1000FFF0=1` | `PANIC: fault injection: panic path` → 下次 boot `last panic: count=1 slot=B pc=0x08080539` |
 
@@ -1060,7 +1060,7 @@ push 一压就变成栈噪声，板子反复以 `runtime fault: code=0x200080a0`
 | 项 | 动作 | 板上证据 |
 | --- | --- | --- |
 | boot 故障红闪 + 同频蜂鸣 | 恢复 shell 发 `faulttest` | `H=1800`（红亮）/`H=1C00`（全灭）各约 500 ms 交替；`I=0800` **只在红亮段第一个采样点**出现；日志 `[boot] fault test: red 1 Hz + beep, until watchdog reset (6 s)`，约 6 s 后 IWDG 复位 |
-| runtime 故障黄闪 + 同频蜂鸣 | 写 `0x1000FFF4=1` | `H=1000`（bit10/bit11 同时为 0 = R+G = 黄）/`H=1C00` 交替；`I=0800` 与黄亮同相；日志 `runtime fault: code=0x00000001, yellow led 1 Hz + beep, until wdt reset`，3 s 后 IWDG 复位、跳板 `rec slot=A` 重启后心跳 `ok` |
+| runtime 故障黄闪 + 同频蜂鸣 | 写 `0x1000FFF4=1` | `H=1000`（bit10/bit11 同时为 0 = R+G = 黄）/`H=1C00` 交替；`I=0800` 与黄亮同相；日志 `runtime fault: code=0x00000001, yellow led 1 Hz + beep, until wdt reset`，约 6 s 后 IWDG 复位（当时量到 3 s，是 IWDG 基准 bug，2026-12-21 修正后 5.84 s）、跳板 `rec slot=A` 重启后心跳 `ok` |
 
 > 13.3 表里 v1.10 的两条日志文案已被 v1.7 取代：`red led 1 Hz` → `yellow led 1 Hz + beep`；`beep 1Hz` → `red 1 Hz + beep`。
 | 崩溃计入回滚 | 写 `0x1000FFF0=3` | btry 0→1→2→3 → `rollback: slot B tried 3 times without clearing btry` → A 起 runtime → `counter cleared` |
@@ -1108,3 +1108,26 @@ push 一压就变成栈噪声，板子反复以 `runtime fault: code=0x200080a0`
 - 槽写错会连环套：B 链接的包写进 A → `verify failed ... reset out of range` → A 变 invalid →
   boot 切到 B → 此后"另一个槽"又变成 A，越刷越回不去。恢复靠直接把 `update.bin` 烧到
   `0x08020000`，再用 `slot a` / `slot b` 把 meta 摆正。
+
+### 13.6 故障态 IWDG 超时基准修正（2026-12-21）
+
+复核功能清单时用串口逐行时间戳量 `faulttest`，发现"6 s"实际只有 **3.70 s**。两个独立错误叠加：
+
+| 错处 | 旧写法 | 实际含义 |
+| --- | --- | --- |
+| `IWDG_PR` | `4`，注释按"PR=32 → 1 kHz" | `PR` 是**分频编码**：0=/4、1=/8、2=/16、3=/32、4=/64 → 500 Hz，2 ms/tick |
+| `IWDG_RLR` | `6000-1`，按 1 ms/tick | `RLR` 只有 12 位（≤4095），写入被截断成 **1903** → 1903 × 2 ms ≈ 3.8 s |
+
+修法：保留 `/64`（500 Hz），按 2 ms/tick 重算 `RLR = 6000/2-1 = 2999`，并加两条 `_Static_assert`
+（`BSL_WDT_FAULT_MS % WDT_TICK_MS == 0`、`BSL_WDT_FAULT_MS / WDT_TICK_MS <= 4096`），
+以后再改超时值会被编译期拦住。`runtime/bsl/bsl_wdt.c` 同错同改。
+
+复测（boot v22 / runtime v12，均 `reset cause: pin|iwdg` 并自动恢复）：
+
+| 侧 | 起算 | 复位 | 结果 |
+| --- | --- | --- | --- |
+| boot（`faulttest`） | `+52 ms`（banner 出现） | `+5882 ms` | 5.83 s ✓ |
+| runtime（`0x1000FFF4=1`） | 注入后首个 `FAULT` 心跳 | 约 5.84 s | 5.84 s ✓ |
+
+同轮另修两处与大版本无关的问题：`project/Makefile` 的 `SRCS` 漏 `fml/fml_bootslot.c`
+（走 make 会 `undefined reference to fml_bootslot_*`）、删除已无引用的 `fml/fml_loader.c/.h`。

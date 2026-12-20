@@ -1,7 +1,7 @@
 # bootloader 硬件验收台账
 
-- 版本：boot v1.12（跳板 + 双副本、恢复模式重试上限）+ runtime v11（健康确认窗口）
-- 日期：2026-12-20
+- 版本：boot v1.12（跳板 + 双副本、恢复模式重试上限，镜像 v22）+ runtime v12（健康确认窗口 + IWDG 基准修正）
+- 日期：2026-12-21（复核轮；§2.2 为 2026-12-20）
 - 板卡：野火 F429 挑战者 V2（STM32F429IGT6）
 - 工具：OpenOCD + CMSIS-DAP、COM6 @115200 8N1、`scripts/ota-send.ps1`
 
@@ -21,7 +21,7 @@
 ### D-1　OTA 收包全程没解锁 Flash，擦写被硬件丢弃却报成功
 
 `bsl_flash_erase_sector()` / `bsl_flash_write()` 只写 `FLASH_CR`，不管 `LOCK` 位；
-`fml_ota.c` 是唯一没有调用 `bsl_flash_unlock()` 的路径，`fml_loader.c`、`fml_sdupdate.c`
+`fml_ota.c` 是唯一没有调用 `bsl_flash_unlock()` 的路径（`fml_sdupdate.c`、`fml_bootota.c`
 都自己解锁，所以这个洞只在串口/USB 通道上暴露。
 
 现象：串口升级打印 `[ota] erasing B ...` / `erase done`，但 SWD 直读 `0x08080000`
@@ -68,7 +68,7 @@
 | A/B 回滚（B 无效） | 擦空 B 后复位 | `slot B: invalid` → `boot slot A attempt 1/3` → 运行 A → `attempt counter cleared` |
 | 双槽健康 | CLI `info` | A `ok v1 crc=0x660A3ADA sig=ok`、B `ok v1 crc=0x74793775 sig=ok`、`meta slot=A btry=0` |
 | 长跑稳定 | 连续监听 30 s | heartbeat 1→26 连续 `ok`，无 fault/panic |
-| 故障蜂鸣到看门狗 | boot `faulttest` / runtime 注入 `0x1000FFF4` | 两侧均约 6 s（runtime 实际约 3 s 因故障计数已累）后 `reset cause: pin\|iwdg` 并自动恢复 |
+| 故障蜂鸣到看门狗 | boot `faulttest` / runtime 注入 `0x1000FFF4` | 两侧均约 6 s 后 `reset cause: pin\|iwdg` 并自动恢复（2026-12-21 修正 IWDG 基准后实测 5.83 s / 5.84 s，见 §2.3；修正前仅 3.70 s） |
 | 收包前 floor 预检（v1.11） | `floor 9` 后发 v1 包（`update-b.bin`） | `[ota] reject: pkg v1 < floor v9, slot untouched`，槽 B crc 仍 `0x74793775` |
 | 预检的 `-Force` 逃逸 | 同上加 `-Force` | `warning: force=1, floor precheck skipped` → 写入成功 → 重启 `slot B: v1 below floor v9, rejected` → 切回 A |
 | 预检放开后正常升级 | `floor 0` 后发 v1 包 | `[ota] erase done` → `done: v1 ... sig=ok` → `meta: slot=B` → 从 B 起 runtime |
@@ -118,6 +118,27 @@
 | 恢复后回归 | 重打 `update.bin`（槽 a v11）→ `flash.ps1 -Mode a` / `-Mode b` → 复位 | 两槽均 v11（A crc `0x55A35036` / B crc `0x2EF57790`），跳 B、健康窗口过后 `attempt counter cleared`，恢复计数在跳转前清零 |
 
 
+### 2.3 复核轮：IWDG 超时基准修正（2026-12-21，boot v22 / runtime v12）
+
+逐项回读代码核对功能清单时发现：故障态"6 s 看门狗复位"实际只有 **3.7 s**。
+实测方法与结果：
+
+| 用例 | 操作 | 实测 |
+| --- | --- | --- |
+| boot 故障态超时 | 恢复 shell 发 `faulttest`，串口逐行打时间戳 | `fault test: red 1 Hz + beep, until watchdog reset (6 s)` → 起算 `+52 ms`、复位 `+5882 ms`（≈5.83 s）→ `reset cause: pin\|iwdg`。**修正前同一用例为 3.70 s** |
+| runtime 故障态超时 | OpenOCD `reset halt` → `mww 0x1000FFF4 1` → `resume` | `runtime fault: code=0x00000001, yellow led 1 Hz + beep, until wdt reset` → 心跳 1…5 打 `FAULT 0x00000001` → 约 5.84 s 复位 `reset cause: pin\|iwdg` → 下一轮心跳恢复 `ok`（注入单元自减为 0，自动恢复） |
+| 双副本 v22 回归 | `pack -Target boot -Ver 22` → `flash -Mode boota` / `bootb` → 复位 | 跳板 `A/B base=… v22 ok size=30420 reset=0x0800956D/0x0801556D` → `pick A` → boot → `slot A v12 crc=0x25EA6B1E` / `slot B v12 crc=0x5EBC4CB8` → 跳 B → `healthy after 10 s, attempt counter cleared` |
+
+根因（boot 与 runtime 两份 `bsl_wdt_start_fault()` 同错）：
+
+1. `IWDG_PR` 写的是**分频编码**（0=/4、1=/8、2=/16、3=/32、4=/64），旧代码注释按"PR=32 → 1 kHz"却写 `4`，实际 500 Hz；
+2. `IWDG_RLR` 只有 12 位（≤4095），旧代码按 1 ms/tick 写 5999，硬件截断成 1903 → 1903 × 2 ms ≈ 3.8 s，与实测 3.70 s 完全对上。
+
+修法：统一按 2 ms/tick（`WDT_PRESC_CODE=4`、`WDT_TICK_MS=2`，RLR=2999），并加两条
+`_Static_assert` 钉住"能被 2 ms 整除"和"≤4096 tick"，避免以后再踩 12 位上限。
+同轮还修掉两处构建/清理问题：`project/Makefile` 的 `SRCS` 漏了 `fml/fml_bootslot.c`
+（用 make 构建会 `undefined reference`）、删掉已无人引用也不参与编译的 `fml/fml_loader.c/h`。
+
 ## 3. 只能人工判定的项（请在板前逐条打勾）
 
 | 项 | 怎么测 | 期望 |
@@ -126,7 +147,7 @@
 | LED AC-2（视觉部分） | 进升级后看灯 | 蓝灯转常亮（接收全程不闪） |
 | LED AC-3 | 正常启动后看灯 | 绿灯 1 Hz 闪 |
 | LED AC-7 | 进恢复模式（按 `R` 或两槽皆无效） | `R` 主动进：红灯常亮 + 只「嘀」一声；两槽皆无效：**红 1 Hz 闪 + 蜂鸣同频** |
-| LED AC-8 | 故障注入后听声音 | **黄灯（R+G）1 Hz 闪**，每 1 s 只在灯亮开头响 1 声（占空比 10%）、音量不刺耳，约 3 s（runtime）/ 6 s（boot）后看门狗复位 |
+| LED AC-8 | 故障注入后听声音 | **黄灯（R+G）1 Hz 闪**，每 1 s 只在灯亮开头响 1 声（占空比 10%）、音量不刺耳，约 6 s 后看门狗复位（两侧同基准，2026-12-21 修正并实测 5.8 s） |
 | LED AC-12（新增） | `faulttest` 与 `0x1000FFF4=1` 各看一次 | 红闪 = boot 故障、黄闪 = runtime 故障，**颜色能一眼分开** |
 | SAFE AC-2 | 直接拔电再上电 | `reset cause` 出现 `por` |
 | SAFE AC-13 | 升级中途拔电 | 旧槽仍可用，元数据不半写 |

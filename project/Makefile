@@ -11,7 +11,7 @@ SRCS := apl/boot_main.c apl/boot_cli.c apl/boot_ind.c apl/boot_log.c \
         bsl/bsl_buzzer.c bsl/bsl_reset.c bsl/bsl_wdt.c bsl/bsl_eeprom.c bsl/bsl_pvd.c bsl/bsl_sd.c bsl/bsl_usb.c \
         fml/fml_image.c fml/fml_meta.c fml/fml_ota.c fml/fml_ymodem.c fml/fml_jump.c fml/fml_panic.c \
         fml/fml_recov.c \
-        fml/fml_sha256.c fml/fml_sign.c fml/fml_floor.c fml/fml_bootota.c \
+        fml/fml_sha256.c fml/fml_sign.c fml/fml_floor.c fml/fml_bootota.c fml/fml_bootslot.c \
         fml/fml_sdupdate.c fml/fml_fat32.c \
         project/startup_stm32f429xx.s
 
