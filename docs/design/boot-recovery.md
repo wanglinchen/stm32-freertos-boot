@@ -1,0 +1,247 @@
+# boot 掉电自恢复设计：跳板 + boot 双副本
+
+> 状态：**设计，未实施**。当前固件（v1.11）仍是"64 KB 运行区 + 64 KB 暂存区"结构，
+> 升级途中掉电只能 SWD 恢复（见 `bootloader.md` §7 与 `fml_bootota.h` 头注释）。
+> 本文给出把 boot 自身升级也做成"掉电自动恢复"的完整改法，**不增加 Flash 占用**。
+
+## 1. 为什么现在做不到
+
+三条硬事实，前两条实测、第三条是器件结构：
+
+1. `0x1FFF7A22`（FLASH_SIZE）读回 `0x0400` = 1024 KB；`0x08100000` 读回 `0xFFFFFFFF`
+   —— 这颗 F429IGT6 是 **1 MB 单 bank**，没有第二 bank 可做 RWW。
+2. 复位后 PC 从 `0x08000000` 取 MSP/Reset。当前擦的正是 `0x08000000..0x0800FFFF`，
+   擦除一开始，这段代码就在消失，**"从介质里恢复自己"在这个结构上不可能**。
+   `fml_bootota_copy_ram` 把拷贝器搬进 RAM 解决了"擦的时候自己还能跑"，
+   但解决不了"擦到一半掉电，复位后没人执行恢复逻辑"。
+3. `fml_bootota.h` 里那句"F429 没有双 bank，这个窗口无法彻底消除"是对的**前提是保持现结构**；
+   换结构就能消除，代价是跳板。
+
+## 2. 目标与不变量
+
+设计只在下面五条同时成立时才算达标，验收按这五条逐条打勾：
+
+| 编号 | 不变量 | 怎么验 |
+| --- | --- | --- |
+| I1 | `0x08000000` 处永远是一段完整可执行的代码 | 跳板独占 S0，且 S0 永久 WRP |
+| I2 | 任何擦写只针对"当前没有在执行"的副本 | 代码审查：擦除调用点只接受非活动副本地址 |
+| I3 | 选哪个副本只由 EEPROM 双副本记录决定 | 掉电测试 T3 八点 |
+| I4 | 升级全程不改选项字节 | 升级流程无 `OPTCR` 写操作 |
+| I5 | 任一时刻至少一份 boot 副本是"已知好"的 | 升级只写非活动副本 |
+
+**跳板永不更新**。这是 I1 的代价，也是整个方案的地基。跳板有 bug 只能 SWD + 解除 WRP
+重烧，所以要按"冻结代码"的标准写：无动态分配、无协议栈、无浮点、路径可穷举。
+
+## 3. 新分区表
+
+总量 128 KB 不变，把 `运行区 64 KB + 暂存区 64 KB` 改切为 `跳板 16 KB + boot A 48 KB + boot B 64 KB`：
+
+| 扇区 | 地址范围 | 大小 | 用途 | 执行地址 | 约束 |
+| --- | --- | --- | --- | --- | --- |
+| S0 | `0x08000000`–`0x08003FFF` | 16 KB | **跳板**（jumper） | `0x08000000` | 代码 ≤ 4 KB，永久 WRP |
+| S1–S3 | `0x08004000`–`0x0800FFFF` | 48 KB | boot 副本 A | `0x08004000` | boot.bin ≤ 48 KB |
+| S4 | `0x08010000`–`0x0801FFFF` | 64 KB | boot 副本 B | `0x08010000` | boot.bin ≤ 64 KB |
+| S5–S7 | `0x08020000`–`0x0807FFFF` | 384 KB | runtime A | `0x08020080` | 不变 |
+| S8–S11 | `0x08080000`–`0x080FFFFF` | 512 KB | runtime B | `0x08080080` | 不变 |
+
+三条几何约束，都要进 `check_parity.py`：
+
+- 跳板必须**独占整个 S0**。不能"跳板占 4 KB、boot A 从 `0x08001000` 起"——
+  F4 的擦除单位是整扇区，擦 boot A 会把跳板一起擦掉。
+- `jumper_base+16K == boot_a_base`、`boot_a_base+48K == boot_b_base`、`boot_b_base+64K == slot_a_base`，首尾相接无空洞。
+- boot A 只有 48 KB，是新的硬上限。当前 boot.bin 28920 B，余 19 KB；构建时断言 `size(boot.bin) ≤ 48 KB`。
+
+boot 副本按地址链两份（和 runtime A/B 同理）：`boot-a.bin` @`0x08004000`、`boot-b.bin` @`0x08010000`。
+向量表、字面池全是绝对地址，两份不能互烧。
+
+## 4. 跳板
+
+### 4.1 职责边界
+
+跳板只做四件事：读记录、验副本、选副本、跳。**不做**：收包、擦写 Flash、跑协议栈、
+响应用户命令。理由：跳板一旦 WRP 就改不了，任何一行多余代码都是永久风险面。
+
+代码预算（合计 ≈ 1.8 KB，上限 4 KB）：
+
+| 模块 | 估算 |
+| --- | --- |
+| 启动/时钟/最小 UART1 打印 | ~500 B |
+| I2C1 读 AT24C02（PB6/PB7，0x50） | ~500 B |
+| CRC32 查表（1 KB 表）+ CRC16 | ~1.1 KB（表可省，改逐位算 +200 B 代码） |
+| 选副本 + `msr msp` / `bx` | ~150 B |
+
+签名验证（HMAC-SHA256，约 +3.5 KB）默认**不开**，理由：副本是收包链路验签后才写进去的，
+跳板再做一次 CRC32 已能兜住"写坏/掉电半写"。开着会顶到 4 KB 上限。
+若要防"用 SWD 直接写一个 CRC 正确的恶意副本"，再开 `JUMPER_VERIFY_SIG` 并把 S0 扩到
+S0+S1（32 KB，boot A 降为 32 KB，放不下当前 boot，故不可选）—— 换句话说**这条路在 1 MB 上走不通**，
+真要安全启动得换 2 MB 器件或外挂安全元件。此处如实记录，不假装能解决。
+
+### 4.2 启动流程
+
+```
+上电/复位
+  │
+  ├─(1) 读 EEPROM 双副本记录，取 seq 大且 CRC 有效的一份 → rec
+  │     两份都无效 → rec 视为 {slot=A, btry=0, seq=0}
+  │
+  ├─(2) 探两份副本：magic / hdr_ver==2 / size≤区大小 / CRC32(payload)
+  │
+  ├─(3) 选目标
+  │     rec 有效 且 btry < 3  → target = rec.slot
+  │     rec 有效 且 btry ≥ 3  → target = 1-rec.slot；rec.btry=0；commit    ← 回退
+  │     rec 无效              → target = 两份都有效 ? (ver 高者) : (有效的那份)
+  │     target 无效但另一份有效 → target = 另一份
+  │     两份都无效             → 进 (6)
+  │
+  ├─(4) rec.btry += 1；commit（**必须先落盘再跳**，否则新副本起不来时无法计数）
+  │
+  ├─(5) SCB->VTOR = target；msr msp；bx reset_vector          → 交给 boot
+  │
+  └─(6) 停机：蓝灯 4 Hz + USART1 打印两份副本各自的失败原因（magic/size/crc），
+        不擦不改，等 BOOT0 进 ROM DFU 或 SWD
+```
+
+`btry` 必须由跳板加：boot 自己要能被回退，就不能让"可能起不来的 boot"负责计数。
+这与现有 app 侧语义一致（boot 跳 app 前 +1、runtime 起来后清 0），只是主体从 boot 换成跳板。
+
+### 4.3 谁清 btry
+
+新 boot 初始化完成后、跳 runtime **之前**清 `btry=0`。语义是"boot 已完成自己的职责"。
+若 boot 在初始化或跳转前 fault，`btry` 保持 1/2，第三次跳板回退。
+runtime 崩溃与 boot 无关，走 app 侧自己的 `btry`（`fml_meta`），两套计数互不干扰。
+
+## 5. EEPROM 记录
+
+AT24C02（256 B）现有占用：`0x00`/`0x80` app 元数据、`0xC0` floor、`0xD0` boot-pending、`0xE0` panic。
+`0x0C–0x7F` 与 `0x8C–0xBF` 都是空的，新增 boot 槽记录放 `0x10` / `0x90`，与 app 元数据完全对称：
+
+| 地址 | 长度 | 内容 |
+| --- | --- | --- |
+| `0x00` | 12 | app 元数据 #0（不变） |
+| `0x10` | 12 | **boot 槽记录 #0（新增）** |
+| `0x80` | 12 | app 元数据 #1（不变） |
+| `0x90` | 12 | **boot 槽记录 #1（新增）** |
+| `0xC0` | 8 | 版本下限 floor（不变） |
+| `0xD0` | 8 | ~~boot-pending~~ **废弃**（见下） |
+| `0xE0` | 16 | panic（不变） |
+
+boot 槽记录 12 B，与 `fml_meta` 同构，直接复用 `fml_meta_crc16` 与"只覆盖较旧副本"的写法则：
+
+```
+u32 magic = 0x4C535442 ('B''T''S''L')
+u16 seq         递增序号
+u8  slot        活动副本：0 = A，1 = B
+u8  btry        已尝试次数（跳板跳前 +1，boot 起来清 0）
+u16 crc16       覆盖前 6 字节
+u16 rsvd
+```
+
+`0xD0` 的 boot-pending **删掉**：新方案里"新副本已写、记录未切"不需要额外标记——
+跳板按"记录优先、版本兜底"就能选对，多一个状态只多一个掉电点。
+（`check_parity.py` 里 boot-pending 的重叠与越界检查随之改为检查 boot 槽记录。）
+
+## 6. 升级流程（与现有实现的差异）
+
+| 步骤 | 现在（stage 方案） | 新方案（双副本） |
+| --- | --- | --- |
+| 收包目标 | S4 暂存区 | **非活动副本**（`0x08004000` 或 `0x08010000`） |
+| 收包校验 | magic/size/CRC/签名 | 同左，不变 |
+| 收完动作 | 置 pending（`0xD0`） | 切 boot 槽记录（`0x10`/`0x90`）+ `btry=0` |
+| 下次启动 | boot 自己擦 S0–S3、从 S4 搬、回读、跳 | **跳板**直接跳新副本，boot 不做任何擦写 |
+| 掉电后果 | 擦 S0–S3 窗口内掉电 = 砖 | 只损失一个非活动副本，另一份照跑 |
+
+`fml_bootota.c` 的改动是"删多增少"：
+
+- `fml_bootota_receive`：`tgt.base/first_sector/last_sector` 从 stage 换成非活动副本；
+  `tgt.vec_lo/hi` 从"运行区"换成"该副本自身地址范围"。
+- `fml_bootota_boot_guard` 与 `fml_bootota_copy_ram` **整段删除**（含 `.ramfunc` 段与
+  `startup` 里的拷贝代码）。这是最大的一笔减法：约 190 行，以及"擦自己"这个固有的复杂点。
+- 新增 `fml_bootslot_load/commit/clear_btry/switch`（可直接复用 `fml_meta.c` 的实现骨架，
+  只换 magic 与地址）。
+- boot 在 `boot_main` 跳 runtime 前调 `fml_bootslot_clear_btry()`。
+
+## 7. 掉电点穷举
+
+八种断点，每一种复位后都还能启动；没有任何一行"擦正在执行的扇区"。
+
+| # | 掉电时刻 | 介质状态 | 复位后跳板 | 结果 |
+| --- | --- | --- | --- | --- |
+| 1 | 写非活动副本途中 | 活动副本完好，非活动半写 | 记录未变、btry=0 → 跳活动副本 | 旧版启动，重试即可 |
+| 2 | 非活动副本写完、记录未切 | 两份完整，记录指旧的 | 按记录跳旧副本 | 旧版启动 |
+| 3 | 写记录副本 #0 途中 | #0 半写，#1 指旧 | seq/CRC 取 #1 | 旧版启动 |
+| 4 | 记录切完、未复位 | 记录指新副本 | 跳新副本，btry=1 | 新版启动 |
+| 5 | 跳板 `btry+1` 落盘途中 | 一次计数丢失 | 取另一份旧记录（btry 少 1） | 最多多重试一轮，不会误回退 |
+| 6 | 新 boot 初始化中 fault | 记录指新副本 | btry 递增直到 3 | 第三次回退旧副本 |
+| 7 | 新 boot 清 btry 时 | 双副本之一半写 | 取另一份（btry=1/2） | 多跳一次后收敛 |
+| 8 | 升级后 runtime 崩 | boot 完好 | 不涉及跳板 | 走 app 侧 btry 换槽 |
+
+**边界，必须写清**：跳板能自动恢复的是"单副本损坏"。两份同时坏只可能来自外部破坏
+（SWD 误擦、Flash 老化、量产误操作），这种情况跳板停机，靠 ROM DFU 兜底，**不声称能自愈**。
+
+## 8. 迁移步骤（一次性，旧板不可原地升级）
+
+旧 boot 不认识新布局，因此这不是 OTA，是一次 SWD 重刷。顺序刻意设计成"每一步之后板子都能启动"：
+
+1. 备份 EEPROM：SWD 读 `0x50` 的 256 B，存档到 `out\tmp\`。
+2. 全片擦除。
+3. 烧 `runtime-a` 到 `0x08020000`（先放一份能跑的 app，后面 boot 起来有东西可跳）。
+4. 烧 **boot A** 到 `0x08004000`。此时 `0x08000000` 还是空的，板子起不来——正常。
+5. SWD 直接读回 `0x08004000` 校验（`mdw` 比头 + 自算 CRC），确认副本 A 是好的。
+6. 烧 **跳板** 到 `0x08000000`。跳板落地的瞬间板子就能启动，且必然选 A。
+7. 烧 **boot B** 到 `0x08010000`（可选；不烧则跳板一直用 A，功能正常）。
+8. 清 EEPROM（记录格式变了，旧记录会被 CRC 挡掉，但显式清掉更干净）。
+9. 复位，确认：跳板打印 `pick A v13`，boot banner 出现，`info` 里能看到 bootstrap 槽。
+
+第 6 步是唯一"烧完就不可回头"的动作，之前必须完成第 5 步的读回校验。
+S0 的 WRP 在第 6 步之后单独使能（先跑通再锁，避免"锁了才发现跳板有问题"）。
+
+## 9. 改动清单
+
+| 文件 | 动作 |
+| --- | --- |
+| `boot/fml/fml_image.h` | 新增 `FML_JUMPER_BASE/SIZE`、`FML_BOOT_A_BASE/SIZE/SECTOR_*`、`FML_BOOT_B_*`；删 `FML_BOOT_STAGE_*` 与 `FML_BOOT_RUN_*` |
+| `boot/fml/fml_bootslot.h/.c` | 新增：boot 槽记录双副本，骨架抄 `fml_meta.c` |
+| `boot/jumper/`（新工程） | `main.c` / `startup` / `stm32f429_jumper.ld`（ORIGIN `0x08000000`，LENGTH 16K，`.text` 超 4K 即链接失败） |
+| `boot/fml/fml_bootota.c` | `receive` 目标改非活动副本；删 `boot_guard` 与 `copy_ram` |
+| `boot/project/stm32f429_boot.ld` | ORIGIN `0x08004000`，LENGTH 48K |
+| `boot/apl/`（CLI） | `bootinfo` 显示两份副本 + 记录；`bootup` 写非活动副本；`bootpend` 删除 |
+| `boot/scripts/pack.ps1` | `-Target boot` 出两份：`boot-a.bin`（卡上 `BOOT.BIN`）、`boot-b.bin`（`BOOT-B.BIN`） |
+| `boot/scripts/flash.ps1` | `-Mode jumper` / `boota` / `bootb`，跳板烧写二次确认 |
+| `boot/scripts/protect.ps1` | 新增 `-Action jumper`：只保护 S0 |
+| `boot/tools/check_parity.py` | 分区断言改三段首尾相接；EEPROM 断言改 boot 槽记录；新增"boot.bin ≤ 48 KB""jumper.bin ≤ 4 KB" |
+| `boot/docs/reqs/bootloader-features.xlsx` | 新增/改写相关条目 |
+| `docs/arch/01-partition-and-image.md` | 实施后按新分区表整篇更新（当前保持现状描述） |
+
+包格式（128 B 头）、`mkupdate.py`、签名方案全部不变——**这次只改布局，不改格式**。
+
+## 10. 验证
+
+静态（每次构建）：
+
+- `python boot\tools\check_parity.py`：三段首尾相接、扇区与地址自洽、EEPROM 记录不重叠不越界。
+- 链接期：`boot-a.bin ≤ 48 KB`、`jumper.bin ≤ 4 KB`（`.text` 段超限直接失败，不靠人眼）。
+
+真机（八点掉电注入 T3，方法：OpenOCD 在目标函数打断点，用 `reset halt` 顺序逼近，或用
+继电器切电 + 计数重试；最省事的是在 `FLASH_SR.BSY` 期间由调试器强制 `reset`）：
+
+| 用例 | 期望 |
+| --- | --- |
+| T1 正常升级 A→B | 跳板打印 `pick B v14 btry=1`；boot 起来后 `info` 显示 boot 槽 = B、btry=0 |
+| T2 连续三次失败 | 烧一个上来就 HardFault 的副本，第三次复位后跳板打印 `fallback to A` |
+| T3 八点掉电 | 每点复位后都能启动到 banner，`info` 里 boot 槽与镜像版本自洽 |
+| T4 双副本失效 | 跳板停机、蓝灯 4 Hz、USART1 打印两份各自的失败原因；BOOT0 进 DFU 可救 |
+| T5 尺寸超限 | 故意加代码把 boot 顶过 48 KB，链接必须失败 |
+| T6 旧记录 | 烧入迁移前 EEPROM 内容，跳板按"记录无效"分支走版本选择，不崩 |
+
+## 11. 风险与取舍
+
+- **跳板冻结**：S0 开 WRP 后跳板不可改。跳板必须在"开 WRP 之前"用 T1–T4 全跑一遍；
+  一旦量产，跳板 bug 只能 SWD 解除 WRP，而这个动作本身有把选项字节写坏的风险。
+- **boot 上限降到 48 KB**：当前 28.9 KB，余量 19 KB。boot 后续若要加功能（比如更大的
+  恢复模式、USB DFU），会先撞这个上限而不是 1 MB 总容量。
+- **产物从 1 个变 3 个**：`jumper.bin`、`boot-a.bin`、`boot-b.bin`。`pack.ps1` 与卡上命名要同步，
+  否则又是"卡上文件名认不到"那类问题。
+- **安全启动走不通**：跳板验签名会顶破 4 KB，扩 S0 又会让 boot A 小于 28.9 KB。1 MB 单 bank
+  上这个需求解不掉，要解决得换 2 MB 双 bank 器件（`STM32F429IIT6`，同 LQFP176）。
+- **收益**：boot 升级与 runtime 升级从此同一套语义——都靠"双副本 + 记录 + 计数回退"，
+  boot 区不再有"擦自己"这个特殊路径，`fml_bootota.c` 净删约 190 行。

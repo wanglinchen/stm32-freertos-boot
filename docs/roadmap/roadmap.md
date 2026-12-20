@@ -3,8 +3,9 @@
 | 项 | 内容 |
 | --- | --- |
 | 更新日期 | 2026-12-20 |
-| 对应当前实现 | boot v1.10，`text 27472 B` / `boot.bin 27488 B`（运行区 64 KB 的 41.9%，余约 38 KB）；v1.9 把 boot 区扩到 64 KB 运行 + 64 KB 暂存（A 槽相应调为 384 KB），v1.10 把故障蜂鸣改成“响到 IWDG 复位”并加 `faulttest` 自检 |
+| 对应当前实现 | boot v1.11，`boot.bin 28920 B`（运行区 64 KB 的 44.1%，余约 36 KB），日志 USART1 / 升级口 USART3；v1.9 把 boot 区扩到 64 KB 运行 + 64 KB 暂存（A 槽相应调为 384 KB），v1.11 修 SD 末块短读、卡上包名改 `RUNTIME.BIN`/`BOOT.BIN` |
 | 用途 | 回答“还差什么、为什么差、下一步做什么”，避免每次重新盘点 |
+| 设计文档 | `docs/design/boot-recovery.md`——跳板 + boot 双副本，消除 boot 升级掉电窗口（未实施） |
 
 ## 1. 已经具备
 
@@ -32,9 +33,9 @@
 | **布局一致性检查** | `tools/check_parity.py` | 比对两侧宏、区域重叠、分区首尾相接、镜像头与打包脚本对齐 |
 | **防降级下限（floor）** | `fml/fml_floor.c`、`apl/boot_cli.c` | EEPROM 0xC0；只人工提升，拒绝超过两槽最高有效版本 |
 | **镜像签名（HMAC-SHA256）** | `fml/fml_sha256.c`、`fml/fml_sign.c`、`fml/fml_sign_key.h` | hdr v2；签名覆盖头+payload；未签名镜像默认拒绝 |
-| **boot 自身 OTA** | `fml/fml_bootota.c`、`.ramfunc` 段 | pending 记录 @0xD0；启动闸门 → RAM 拷贝器搬 S4 → S0-S3 |
+| **boot 自身 OTA** | `fml/fml_bootota.c`、`.ramfunc` 段 | pending 记录 @0xD0；启动闸门 → RAM 拷贝器搬 S4 → S0-S3。**掉电窗口见 `docs/design/boot-recovery.md`** |
 | **升级口可切 USART3** | `bsl/bsl_board.h`、`scripts/build.ps1 -Uart 3` | 单点开关 `BSL_LOG_UART`，日志与升级口永远同路 |
-| **SD 卡升级通道（SDIO 1 位）** | `bsl/bsl_sd.c`、`fml/fml_sdupdate.c`、`fml/fml_fat32.c` | 文件优先（FAT32 根目录 `RUNTIME.BIN`/`BOOT.BIN`），回落 LBA 2048 裸块；`sd` / `sdupdate a\|b\|boot`；上电按住 KEY1 自动升级 |
+| **SD 卡升级通道（SDIO 1 位）** | `bsl/bsl_sd.c`、`fml/fml_sdupdate.c`、`fml/fml_fat32.c` | 文件优先（FAT32 根目录 `RUNTIME.BIN`/`BOOT.BIN`），回落 LBA 1024 裸块；`sd` / `sdupdate a\|b\|boot`；上电按住 KEY1 自动升级 |
 | **SDIO 的 PLL48（不改 SYSCLK）** | `bsl/bsl_board.c` 的 `bsl_board_pll48_init()` | 只开 PLL、SW 仍指向 HSI，串口/超时/SysTick 一行不动 |
 
 ## 2. 未实现
@@ -48,7 +49,7 @@
 | — | ~~USB 升级通道（CDC-ACM）~~ | **已实现（v1.8）**：`bsl/bsl_usb.c` 约 2.5 KB，`usbup a\|b\|boot` + 上电窗口 `R` 进 shell；CDC 复用 YMODEM 与同一套校验 | 台架已验证核初始化与失败收摊，**PC 侧枚举 + 整包传输待插线** | — |
 | P3 | 其它升级通道（CAN/网络） | 只剩串口 + SD + USB 三条路 | 现场若连 USB 都没有就只能拆机 | 网络升级应在 runtime 做（见下） |
 | P3 | **无线 OTA（runtime 侧下载 → 写另一槽 → 置 pending）** | boot 侧校验/回滚已齐，runtime 侧 `fml` 还只有 `.gitkeep` | 现场必须人到现场插卡或接线 | 需 WiFi 模组 AT 或 lwIP；写 Flash 的代码必须放 SRAM |
-| P3 | 消除 boot 自更新掉电窗口 | 无 | 硬件的 `DB1M` 双 bank 换不来"可交换启动"（F4 无 bank swap，复位向量恒在 bank1），擦 S0 掉电仍只能 SWD | 只在 S0 里保留 4~8 KB 永不擦除的 stub，主体 boot 迁到 bank2 或外部 Flash；代价是分区与链接脚本整体重排 |
+| P2 | 消除 boot 自更新掉电窗口 | **已出设计（未实施）**：`docs/design/boot-recovery.md`——跳板 S0 16 KB + boot A 48 KB + boot B 64 KB，总量不变 | 现状擦 S0–S3 的窗口内掉电即砖，只能 SWD | 不需要 bank2、也不需要外部 Flash：把现有 128 KB（运行区+暂存区）重切即可；代价是跳板永久 WRP、boot 上限降到 48 KB、产物从 1 个变 3 个 |
 | P3 | 升级包压缩 / 差分升级 | 无 | 大包传输慢 | 需先在 runtime 侧定分区余量 |
 
 ## 3. 验证债（代码写了但没上板）

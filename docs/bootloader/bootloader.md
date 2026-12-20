@@ -620,8 +620,10 @@ v1.10 及以前的 floor 只在**启动选槽**时生效：降级包能一路传
   实测会触发 `dwarf line number information for .data ignored` + `.LVU* undefined symbol` 编译失败。
 - 调用点还有一个链接器副产物：`__fml_bootota_copy_ram_veneer @0x080032E8`（BL 超出 ±16 MB 长跳范围），
   它在擦除**之前**就被执行，安全。
-- **掉电窗口（不可消除）**：关卡"擦掉 S0 之后、写满之前"掉电，运行区就是半成品，只能接 SWD 恢复。
-  F429 的双 bank 是**选项字节 `DB1M` 可选项**（1 MB 型号专用，RM0090 Table 17），不是硬件缺失；但复位向量永远从 bank1 的 `0x08000000` 取，而 boot 运行区 S0-S3 就在 bank1，擦 S0 时无法从该 bank 取指，切双 bank 也消不掉这个窗口（详见 §10 与 roadmap P3）。产品侧的兜底仍是"升级时保证供电"。
+- **掉电窗口（保持本结构则不可消除）**：关卡"擦掉 S0 之后、写满之前"掉电，运行区就是半成品，只能接 SWD 恢复。
+  F429 的双 bank 是**选项字节 `DB1M` 可选项**（1 MB 型号专用，RM0090 Table 17），不是硬件缺失；但复位向量永远从 bank1 的 `0x08000000` 取，而 boot 运行区 S0-S3 就在 bank1，擦 S0 时无法从该 bank 取指，切双 bank 也消不掉这个窗口（详见 §10 与 roadmap）。
+  **换结构能消掉**：`docs/design/boot-recovery.md` 给出"跳板 16 KB + boot A 48 KB + boot B 64 KB"的重切方案，
+  升级只写非活动副本、永不擦正在执行的扇区，总量不变（未实施）。产品侧的兜底仍是"升级时保证供电"。
   这是接受该项需求时明确拍板的代价。
 
 
@@ -848,7 +850,8 @@ S0-S3 后如果不跟着改，擦完前 32 KB 就往下写，S2/S3 里的旧内�
   `usbup a` + `ota-send.ps1 -Port COMx -NoTrigger`。
 - **签名密钥目前是明文开发密钥**（`fml/fml_sign_key.h`），量产前必须替换；
   且对称方案只防伪造、不防提取，真要防提取得上 RDP + 安全启动。
-- **boot 自更新的掉电窗口**（§8.6）无法消除，只能靠"升级时不断电"。
+- **boot 自更新的掉电窗口**（§8.6）在现结构下无法消除，只能靠"升级时不断电"；
+  换结构可消除，方案见 `docs/design/boot-recovery.md`（跳板 + boot 双副本，未实施）。
 - RDP 未启用：产线收尾脚本 `boot\scripts\provision.ps1`（`-Wrp run|enable|none` / `-Unlock` / `-Simulate` / `-Yes`）已就绪并在实机跑通模拟流程，但 level 1 会让 SWD 永久不可读，默认不置。PVD（8.1）、panic 记录（8.2）、恢复模式命令行（8.3）、
   floor（8.4）、签名（8.5）、boot 自更新（8.6）、SD 卡通道（6.2）分别已在 v1.4 / v1.5 / v1.6 落地。
 - **SD 卡通道的限制**（v1.6 裸块 / v1.7 文件）：
