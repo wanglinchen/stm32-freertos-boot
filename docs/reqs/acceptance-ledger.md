@@ -1,7 +1,7 @@
 # bootloader 硬件验收台账
 
 - 版本：boot v1.13（跳板 + 双副本、恢复模式重试上限、副本健康窗口，镜像 v23）+ runtime v12（健康确认窗口 + IWDG 基准修正）
-- 日期：2026-12-21（复核轮 + 副本健康窗口；§2.2 为 2026-12-20）
+- 日期：2026-12-21（复核轮 + 副本健康窗口 + 免人工上板轮；§2.2 为 2026-12-20）
 - 板卡：野火 F429 挑战者 V2（STM32F429IGT6）
 - 工具：OpenOCD + CMSIS-DAP、COM6 @115200 8N1、`scripts/ota-send.ps1`
 
@@ -15,6 +15,7 @@
 | 灯语 / 蜂鸣 | 颜色、频率、时长 | 只能人眼人耳判定，见 §3 待人工打勾项 |
 | 断电类 | `por` 复位源、掉电中断写 | 需人工拔电，见 §3 |
 | v1.11 上板验证轮 | 功能清单 42 项"未上板"逐项上板 | 验掉 23 项（含 CRC/签名双闸门、3 次崩溃回滚、恢复模式驻留），其余 19 项差硬件或需人工，见功能清单"上板验证"列 |
+| v1.13 免人工上板轮 | 17 项"未上板"里不需要人工参与的 10 项 | **全部通过**（SD 认卡/时钟/命令、panic 两步提交、panic 死循环、串口短超时、蓝灯 1 Hz、跳转前绿灯、boot 不碰 IWDG、boot OTA 中途掉电），详见 §2.5；余 7 项需卡上镜像、欠压/写失败、人耳、option byte |
 
 ## 1. 本轮修掉的 3 个缺陷（都是"静默成功"型）
 
@@ -153,13 +154,40 @@
 | 不误触 app 回滚 | 同上（断点选在 meta 提交之前） | 三次拦截期间 app 元数据 btry 恒为 0，槽位与回滚状态未变 |
 | 恢复模式仍清 | 代码路径 | `boot_recovery_enter()` 开头清 btry：能进恢复模式说明校验流程跑完了，不该被跳板当坏副本换走（否则两槽皆坏的救砖场景会在 6 次复位后被切走） |
 
+### 2.5 免人工上板轮：17 项里的 10 项（2026-12-21，boot 镜像 v23 / runtime v12）
+
+功能清单里 17 项"未上板"按"是否必须有人在板前参与"拆开：6 项纯自动、3 项需临时改码或重烧、
+8 项必须人工。前面 10 项（含序号 59 的掉电注入）本轮全部上板跑完，**没有一项需要人工在场**。
+
+| 序号 | 功能项 | 手法 | 实测 |
+| --- | --- | --- | --- |
+| 28 | SDIO 1 位卡驱动 | 恢复 shell 敲 `sd` | `card : sdhc/sdxc blocks=15613952`（约 7624 MB，1-bit mode）；CMD0/8/55/41/2/3/9/7 全链走通，CMD17 读到 FAT32 引导区 `fat32 ok part=2048 spc=8 root_cl=2`。**板上本来就插着一张 7.6 GB SDHC 卡**，此前"板上未插卡"的判断是错的 |
+| 29 | SDIO 只开 PLL48 | `sd` 后 `halt` 读寄存器 | `RCC_PLLCFGR=0x04003010`（M=16 / N=192 / P=2 / Q=4、PLLSRC=HSI）、`RCC_CFGR.SW` 仍指 HSI、`RCC_APB2ENR=0x810`（含 bit11 SDIOEN）、`RCC_DCKCFGR2=0`（SDIOSEL=0 → PLL48CK）、`SDIO->POWER=0x03`、`SDIO->CLKCR=0x10A`（CLKEN=1、WIDBUS=0） |
+| 33 | `sd` / `sdupdate` | `sd`、`sdupdate a` | `sd` 打印卡信息 + `package : bad package header` + `diag: root has no file entry`；`sdupdate a` 打印 `[sd] target slot A @0x08020000` → `[sd] error: bad package header (LBA 1024)` → `failed=0xFFFFFFFE`（-2），随后 `fallback to slot B` 正常启动——**失败路径不挂死、不 brick** |
+| 42 | panic 两步提交 | B 槽 `0x080833B6`（补 magic 那一步）下断点，命中即 `reset` | 重启后 boot 无 `last panic` 行、`panic` 回读 `none`（连读三次一致）；对照组不打断点则 `last panic: count=1 slot=A`。半条记录被判无效，不是因为没写进去 |
+| 44 | panic 后可切死循环 | `APP_PANIC_REBOOT` 临时置 0 重编（25008 B）烧 B 槽 | 注入 panic 后 5 s 无新 banner、`pc=0x08080522`（`panic_stop` 的 `b .`）、`GPIOH->ODR=0x1C00` 三灯全灭。**实测没有红灯**，原表述按实测改；随后改回 1 重编 25116 B、`flash -Mode b` Verified OK 复原 |
+| 48 | 串口短超时 | COM6 触发 `upgrade`，COM5（USART3）发块 0 后主动停发 | 60.7 s 后 `[ota] stalled` → `upgrade failed=0xFFFFFFFD`（-3）→ 回正常流程；阈值即 `FML_YMD_START_MS=60000` |
+| 49 | 蓝灯 1 Hz | `reset run` 后每 20 ms 采 `GPIOH->ODR` 共 160 点 | t=278→1310 ms：蓝亮 `0x0C00` 502 ms / 全灭 `0x1C00` 468 ms，展示窗口 1032 ms，满足"≥1 s 且至少一个完整亮灭周期" |
+| 50 | 跳转前绿灯 | 同一次采样 | t=2182–2496 ms 出现 `0x1400` 绿亮 314 ms，t=2528 ms 起进 runtime 的 `0x1400/0x1C00` 交替。代码 `FML_GREEN_SHOW_MS=300`，原"3 s 常亮"系笔误 |
+| 55 | boot 不碰 IWDG | boot 恢复 shell 与 runtime 正常态各读一次 | boot 全程 `IWDG->PR=0`、`RLR=0x0FFF`（复位默认）、`SR=0`；runtime 正常态同样 `0xFFF`。runtime 只在故障态武装（`PR=4` / `RLR=2999`）且武装后不再喂 |
+| 59 | boot 自身 OTA 中途掉电 | 当前跑副本 A，`bootup` 向非活动副本 B 传 4 块（4096/30552 B）后 `reset` 模拟掉电 | 复位后跳板 `A v23 ok` / `B invalid (crc32)` → `pick A` 正常启动 v1.13，未变砖；随后 `flash -Mode bootb` 重烧恢复，A/B 均 v23 ok、`btry=0` |
+
+本轮同时纠正的三处文档口径（功能清单同轮改）：
+
+- 序号 50 的"跳转前 3 s 常亮" → 实测与代码均为 300 ms；
+- 序号 44 的"关中断死循环 + 红灯" → 实测三灯全灭（灯保持崩溃瞬间状态）；
+- 序号 55 的"runtime 初始化完成后自行启动并持续喂狗" → 实际只在故障态武装且不喂。
+
+序号 59 这里做的是**单点**掉电注入（传输约 13% 处），`boot-recovery.md §10` 的八点掉电矩阵仍未做。
+取证脚本均为一次性 PowerShell / Tcl（采样 `GPIOH->ODR`、断点注入、COM5 传输），跑完即弃，未入库。
+
 ## 3. 只能人工判定的项（请在板前逐条打勾）
 
 | 项 | 怎么测 | 期望 |
 | --- | --- | --- |
-| LED AC-1 | 上电观察 boot 阶段 | 蓝灯 1 Hz 闪 |
+| LED AC-1 | 上电观察 boot 阶段（GPIO 采样已证 502 ms 亮 / 468 ms 灭，人眼只做最终确认） | 蓝灯 1 Hz 闪 |
 | LED AC-2（视觉部分） | 进升级后看灯 | 蓝灯转常亮（接收全程不闪） |
-| LED AC-3 | 正常启动后看灯 | 绿灯 1 Hz 闪 |
+| LED AC-3 | 正常启动后看灯（runtime 侧已采到 `0x1400/0x1C00` 交替） | 绿灯 1 Hz 闪 |
 | LED AC-7 | 进恢复模式（按 `R` 或两槽皆无效） | `R` 主动进：红灯常亮 + 只「嘀」一声；两槽皆无效：**红 1 Hz 闪 + 蜂鸣同频** |
 | LED AC-8 | 故障注入后听声音 | **黄灯（R+G）1 Hz 闪**，每 1 s 只在灯亮开头响 1 声（占空比 10%）、音量不刺耳，约 6 s 后看门狗复位（两侧同基准，2026-12-21 修正并实测 5.8 s） |
 | LED AC-12（新增） | `faulttest` 与 `0x1000FFF4=1` 各看一次 | 红闪 = boot 故障、黄闪 = runtime 故障，**颜色能一眼分开** |
