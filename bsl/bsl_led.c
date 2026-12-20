@@ -12,6 +12,7 @@ typedef struct {
 static const led_map_t k_led_map[BSL_LED_COUNT] = {
     { BSL_LED_BLUE_GPIO,  BSL_LED_BLUE_PIN  },
     { BSL_LED_GREEN_GPIO, BSL_LED_GREEN_PIN },
+    { BSL_LED_RED_GPIO,   BSL_LED_RED_PIN   },
 };
 
 static inline void gpio_config_output(gpio_regs_t *port, uint8_t pin)

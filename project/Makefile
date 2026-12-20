@@ -5,17 +5,26 @@ TARGET   := boot
 BUILD    := build
 LDSCRIPT := project/stm32f429_boot.ld
 
-SRCS := apl/boot_main.c \
+SRCS := apl/boot_main.c apl/boot_cli.c apl/boot_ind.c apl/boot_log.c \
+        apl/boot_update.c apl/boot_recovery.c \
         bsl/bsl_board.c bsl/bsl_led.c bsl/bsl_time.c bsl/bsl_uart.c bsl/bsl_flash.c \
-        fml/fml_image.c fml/fml_loader.c fml/fml_jump.c \
+        bsl/bsl_buzzer.c bsl/bsl_reset.c bsl/bsl_wdt.c bsl/bsl_eeprom.c bsl/bsl_pvd.c bsl/bsl_sd.c bsl/bsl_usb.c \
+        fml/fml_image.c fml/fml_meta.c fml/fml_ota.c fml/fml_ymodem.c fml/fml_jump.c fml/fml_panic.c \
+        fml/fml_sha256.c fml/fml_sign.c fml/fml_floor.c fml/fml_bootota.c \
+        fml/fml_sdupdate.c fml/fml_fat32.c \
         project/startup_stm32f429xx.s
 
 INCLUDES := -Iapl -Ibsl -Ifml -Iproject
 
+# 升级口：1 = USART1(PA9/PA10)，3 = USART3(PC10/PC11)
+UART     ?= 1
+DEFS     := -DBSL_LOG_UART=$(UART)
+
 CPU      := -mcpu=cortex-m4 -mthumb -mfloat-abi=soft
-CFLAGS   := $(CPU) -std=c11 -O2 -g3 -Wall -Wextra -ffunction-sections -fdata-sections $(INCLUDES)
+CFLAGS   := $(CPU) -std=c11 -O2 -g3 -Wall -Wextra -ffunction-sections -fdata-sections $(DEFS) $(INCLUDES)
 LDFLAGS  := $(CPU) -T$(LDSCRIPT) -nostartfiles -Wl,--gc-sections \
-            -Wl,-Map=$(BUILD)/$(TARGET).map -specs=nano.specs -specs=nosys.specs
+            -Wl,-Map=$(BUILD)/$(TARGET).map -specs=nano.specs -specs=nosys.specs \
+            -Wl,--no-warn-rwx-segments
 
 PREFIX ?= arm-none-eabi-
 CC     := $(PREFIX)gcc

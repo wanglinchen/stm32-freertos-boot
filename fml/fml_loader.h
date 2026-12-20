@@ -1,3 +1,4 @@
+/* 已停用（A/B 双槽）：staging 区被 Slot B 占用，搬运逻辑由 fml_ota 直接写目标槽取代。\n * 本文件不再参与构建（不在 project/Makefile 的 SRCS 与 scripts/build.ps1 的 $Sources 中），\n * 保留仅为对照单槽时代的实现思路。 */
 /**
  * @file    fml_loader.h
  * @brief   staging 区升级包 -> app 区 的搬运。

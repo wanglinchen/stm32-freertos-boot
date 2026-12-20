@@ -1,0 +1,838 @@
+# STM32F429IGT6 Bootloader 设计说明
+
+> 板卡：野火 F429 挑战者 V2（STM32F429IGT6）。灯与蜂鸣的硬件事实取自参考工程设备树
+> `project/dts/fire_board.dtsi`：RGB 三合一（R=PH10 / G=PH11 / B=PH12，共阳低电平点亮）、
+> 有源蜂鸣器（PI11，经 Q2 三极管，高电平响）。灯语需求见 `docs/reqs/led-indicator.md` v1.5。
+
+## 1. 目标与指示灯语义
+
+| 阶段 | 蓝灯 (PH12) | 绿灯 (PH11) | 红灯 (PH10) | 蜂鸣器 (PI11) |
+| --- | --- | --- | --- | --- |
+| bootloader 正常运行（运行态） | **1 Hz 闪烁** | 灭 | 灭 | 静音 |
+| 串口 / USB 升级（YMODEM 接收中） | 常亮 | 灭 | 灭 | 静音 |
+| boot 自身升级（收到 `B`，写入暂存区） | 常亮 | 灭 | 灭 | 静音 |
+| **SD 卡升级（`sdupdate` 或按住 KEY1）** | **常亮** | 灭 | 灭 | 静音 |
+| 校验通过、即将跳转 | 灭 | 常亮 300 ms | 灭 | 静音 |
+| 两槽都无可用镜像（恢复模式驻留） | 灭 | 灭 | **常亮** | **每秒 1 声，响到 IWDG 复位（约 6 s）；期间有人按串口则静音** |
+| runtime 运行中 | 灭 | 1 Hz 闪烁 | 灭 | 静音 |
+| runtime 出错（fault） | 灭 | 灭 | 1 Hz 闪烁 | **每秒 1 声，响到 IWDG 复位（约 6 s）** |
+
+灯与蜂鸣的实际引脚、极性全在 `bsl/bsl_board.h`：`BSL_LED_{RED,GREEN,BLUE}_{GPIO,PIN}` +
+`BSL_LED_ACTIVE_HIGH`（本板为 0，低电平点亮）、`BSL_BUZZER_{GPIO,PIN,ACTIVE_HIGH}` +
+`BSL_BUZZER_PERIOD_MS` / `BSL_BUZZER_ON_MS`。
+
+蜂鸣器是**有源**器件（自带振荡电路），只受 GPIO 开关控制，没有载波、也没有"占空比调音量"；
+`bsl_buzzer_alert_poll()` 只是把 PI11 每 1000 ms 拉高 100 ms，音量由硬件（R25 / 器件本身）决定。
+
+### 1.1 蜂鸣器硬约束：不许长鸣，故障态的"终止条件"是看门狗复位
+
+现场反馈过"蜂鸣器一直在响"，根因是恢复 CLI 驻留环里无条件驱动 `bsl_buzzer_alert_poll()`，
+只要板子停在 shell 里就一直叫。v1.10 起 boot 与 runtime 统一成**同一条逻辑**：
+
+> 故障 → 1 Hz「滴滴滴」 → **IWDG 到点复位** → 重新启动再判一遍；
+> 只要故障还在就再叫一轮，故障消失自然安静。
+
+| 场景 | 行为 | 实现 |
+| --- | --- | --- |
+| 故障态（无可用镜像 / runtime fault） | 1 Hz「滴滴滴」，**一直响到 IWDG 复位（`BSL_WDT_FAULT_MS` = 6 s）** | `bsl_wdt_start_fault()` + `bsl_buzzer_alert_poll()` / `bsl_beep_alert_poll()` |
+| 故障但现场有人操作 | 宽限 `BSL_WDT_GRACE_MS`（1.5 s）内出现任何串口输入 → 立即静音、**不**武装 IWDG，恢复 shell 留给人用 | `recovery_hold(fault=1)` |
+| 用户主动进恢复 shell（按 `R`） | 只「嘀」一声 100 ms，不武装 IWDG | `recovery_hold(fault=0)` |
+| `faulttest` 自检（fault=2） | 立刻武装 IWDG + 1 Hz 鸣叫，输入也不取消，用于验证"响到复位" | `boot_cli.c` → `boot_recovery_enter(2)` |
+| 任何串口输入 / 跳转前 | 立即静音 | `recovery_hold()` 内分支、`release_before_jump()` |
+| 正常启动、升级中、正常运行 | 全程静音 | `bsl_buzzer_init()` / `bsl_beep_init()` 先写静音电平再切输出 |
+
+两条兜底保证"绝不长鸣"：
+1. **硬件复位**是 IWDG 到点的必然结果（6 s），长鸣最多持续一个周期；
+2. 软件侧仍保留 `BSL_BUZZER_ALARM_MAX_MS` / `BSL_BEEP_MAX_MS` = 30 s 的静音上限，
+   作为 IWDG 因故没起来（如 LSI 停振、寄存器被改写）时的最后一道闸。
+
+IWDG 只在故障态启动（软件启动后无法关闭）：boot 正常运行路径**不碰** IWDG，
+`fml_jump.c` 也明确不在跳转前动它，避免把 boot 与 runtime 的生命周期绑死。
+
+## 2. Flash 分区（boot 运行区 + boot 暂存区 + A/B 双槽，1 MB）
+
+| 区域 | 起始地址 | 大小 | 扇区 | 说明 |
+| --- | --- | --- | --- | --- |
+| boot 运行区 | `0x08000000` | 64 KB | 0-3（4×16 KB） | 本 bootloader 实际执行的位置 |
+| boot 暂存区 | `0x08010000` | 64 KB | 4（64 KB） | boot 自身 OTA 的收包区，不执行 |
+| Slot A | `0x08020000` | 384 KB | 5-7（3×128 KB） | 镜像 A，payload 从 `0x08020080` 起 |
+| Slot B | `0x08080000` | 512 KB | 8-11（4×128 KB） | 镜像 B，payload 从 `0x08080080` 起 |
+
+两槽**非对称**是分区让位的结果：S4（64 KB）被 boot 暂存区占掉，A 只剩 S5–S7 三个 128 KB 扇区，B 从 S8 起有四个，所以 A 天然比 B 小。
+
+**boot 区为什么拆成"运行 + 暂存"**（REQ-BOOT-014）：boot 自身 OTA 必须先把新包写进一个
+**不与运行区同扇区**的地方，再在启动最早期搬过去——边擦边跑会把自己擦掉。代价是运行区上限
+（v1.2 时为省空间曾压到 32 KB；v1.9 扩成 64 KB 运行 + 64 KB 暂存，`boot.bin` **27 148 B（41.4%）**（v1.8 加 USB 通道后从 18.4 KB 涨上来，
+缺陷修正补 200 B，v1.7 的 FAT32 只读解析 +2.1 KB，v1.8 的 USB CDC 再 +4.7 KB；
+同一份源码 `-O2` 要 30 816 B（94%，只剩 1.9 KB），所以 v1.8 起改 `-Os`——boot 没有性能要求，
+余量比几个周期的优化值钱）；`check_parity.py` 会守着"运行区结束地址 == 暂存区起始地址"这条首尾相接的约束。
+
+每槽前 128 B 是升级包头，payload 紧跟其后——`SCB->VTOR` 要求向量表 128 字节对齐，
+把头放在 payload 之前正好满足，搬运/接收时不需要额外对齐处理。
+
+**槽与镜像不能互换**：两个镜像链接基址不同（`0x08020080` / `0x08080080`），
+向量表、字面池里全是绝对地址，A 的 bin 写进 B 槽必然跑飞。构建时用 `-Slot a|b` 区分。
+boot 自己的镜像链接在 `0x08000000`（运行区），**它永远是写给运行区的**，
+但传输时先落在 `0x08010000`——所以 boot 包的向量表校验必须显式给范围
+（`fml_image_check_vec(base, size, info, 0x08000000, 0x08010000)`），否则会稳定报
+`reset out of range`。
+
+## 3. 升级包格式（hdr v2，带签名）
+
+128 字节小端头 + payload（payload 开头就是向量表）：
+
+| 偏移 | 字段 | 类型 | 说明 |
+| --- | --- | --- | --- |
+| 0x00 | magic | u32 | `0x544F4F42`（'BOOT'） |
+| 0x04 | hdr_ver | u16 | 当前为 **2**（v1 包一律拒绝） |
+| 0x06 | img_ver | u16 | 镜像版本，同时是防降级的比较对象 |
+| 0x08 | size | u32 | payload 字节数 |
+| 0x0C | crc32 | u32 | payload 的 CRC32（zlib 多项式 0xEDB88320） |
+| 0x10 | entry_off | u32 | 入口相对 payload 的偏移，正常 0 |
+| 0x14 | build_id | u32 | 构建序号/时间戳，仅追溯 |
+| 0x18 | sig_alg | u32 | 0 = 未签名，1 = HMAC-SHA256 |
+| 0x1C | sig_len | u32 | 签名长度（HMAC-SHA256 固定 32） |
+| 0x20 | sig | 32 B | 签名值 |
+| 0x40 | reserved | 64 B | 置 0 |
+
+格式校验 `fml_image_check()` / `fml_image_check_vec()` 依次检查，失败原因用
+`fml_image_strerror()` 翻译：
+
+| 返回 | 含义 |
+| --- | --- |
+| 0 | 有效 |
+| -1 | magic 不对 |
+| -2 | hdr_ver 不是 2（旧包） |
+| -3 | size 越界（0 或超过区域） |
+| -4 | MSP 不在 `0x20000000..0x20020000` |
+| -5 | Reset 没有 Thumb 位 |
+| -6 | Reset 落在允许区间之外（头损坏能让 app 跳回 boot，形成无限自重启，所以必须查） |
+| -7 | CRC32 不符 |
+| -8 | 未签名镜像（`FML_SIGN_REQUIRE=1` 时直接拒） |
+| -9 | 验签失败 |
+
+### 3.1 签名覆盖范围与密钥边界
+
+- 算法：**HMAC-SHA256**（对称预共享密钥），实现在 `fml/fml_sha256.c` + `fml/fml_sign.c`，
+  不依赖 mbedTLS/OpenSSL，boot 体积只增加约 3 KB。
+- 覆盖范围 = **`sig[32]` 清零后的 128 B 头 + payload**。也就是说 `img_ver` / `crc32` /
+  `build_id` 全在签名里，改任何一个字段都会验签失败——否则攻击者可以改版本号绕过防降级，
+  或改 CRC 让坏包通过。
+- 密钥唯一来源：`fml/fml_sign_key.h` 的 `k_fml_sign_key[32]`（**开发用示例值，量产必须更换**）。
+  上位机 `tools/mkupdate.py` 用正则**直接解析该头文件的字节**再签名，不另存一份密钥，
+  从根上避免"打包端和 boot 端密钥不一致"这种只能靠现象反推的故障。
+- 选 HMAC 而不是 ECDSA/RSA 的理由：F429 上用纯 C 跑 ECDSA P-256 验签要几十毫秒 + 十几 KB
+  代码，而本产品的威胁模型是"串口/USB 能被别人摸到"，不是"攻击者能读走固件里的密钥"。
+  对称方案的代价是密钥在固件里可被读出——所以它防的是**伪造包**，不是**提取密钥**；
+  真要防后者得上 RDP + 安全启动，见 §10。
+- 降级配置：`build.ps1`/`Makefile` 可传 `-DFML_SIGN_REQUIRE=0` 临时放行未签名包（仅调试用），
+  默认值是 1。
+
+
+## 4. 元数据（AT24C02，双副本）
+
+`btry`（尝试次数）每次启动都要 +1，写片内 Flash 会很快磨掉扇区寿命，所以放 EEPROM。
+AT24C02 @ I2C1（SCL=PB6 / SDA=PB7，地址 0x50，256 B，页 8 B）。
+
+| 副本 | 地址 | 记录内容（12 B） |
+| --- | --- | --- |
+| 0 | `0x00` | `magic` u32 / `seq` u16 / `slot` u8 / `btry` u8 / `crc16` u16 / 保留 u16 |
+| 1 | `0x80` | 同上 |
+
+- 写永远只覆盖**较旧**的那一份（按 `seq` 判断），任何时刻掉电都至少留一份完整记录；
+- 写完立刻回读比对，内容不对就报错（地址错位/器件异常只有回读才看得见）；
+- 两份都无效时 boot 退化为"只用 A 槽、不做回滚"——EEPROM 没焊也必须能启动。
+
+AT24C02 的 256 B 在 v1.5 已排满，四块区域互不重叠，由 `tools/check_parity.py` 与
+runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
+
+| 区域 | 起始 | 长度 | 用途 |
+| --- | --- | --- | --- |
+| OTA 元数据副本 0/1 | `0x00` / `0x80` | 12 B ×2 | slot / btry / seq |
+| 防降级下限（floor） | `0xC0` | 12 B | `magic('FLOR') | ver_min | rsvd | crc16 | rsvd2`，CRC 覆盖前 8 B |
+| boot 待应用记录 | `0xD0` | 8 B | `magic('PEND') | ver | crc16`，CRC 覆盖前 6 B |
+| panic 记录 | `0xE0` | 32 B | 崩溃现场（见 8.2） |
+
+单条记录都是"整条写 + 回读比对"，因为它们都很小（≤32 B），页写一次就能落下，
+不需要日志式磨损均衡；EEPROM 的擦写寿命（1e6 次）对这个写入频率足够。
+
+## 5. 启动流程
+
+1. `bsl_board_init()`：HSI 16 MHz、APB1/APB2 不分频；SysTick 1 ms；LED、蜂鸣器、EEPROM、串口 115200。
+   蜂鸣器初始化时先把 PI11 钉成"不响"电平再配成输出，避免上电咔哒一声。
+2. 蓝灯 1 Hz 闪烁 + banner（`v1.9`）+ `reset cause` + `pvd: <mV> mV, ok|LOW` + boot 区写保护状态（只警告）。
+3. **`fml_bootota_boot_guard()`：boot 自身 OTA 闸门**（§8.6）。必须排在"'任何 Flash 校验/选槽"之前：
+   它一旦搬运成功就不返回，后续代码所在的老镜像已经不存在了。
+4. 展示窗口 `FML_BOOT_BLINK_MS`（1000 ms）后，`FML_OTA_TRIGGER_MS`（400 ms）内：
+   收到 `Y` 进 app 串口升级，收到 `B` 进 boot 自身升级（收包到暂存区→置 pending→复位），
+   收到 `R` 直接进恢复命令行（**v1.8**：否则两槽都健康时命令行根本没有入口，
+   `usbup` / `sdupdate` / `sig` 这些命令只在"已经砖了"的时候才用得上）。
+4.1 **（v1.6）KEY1 按住**：`Y` 窗口结束后读 PA0（按下为高），按住就试一次 SD 卡自动升级
+   （目标槽规则同串口：当前槽能跑就写另一槽）。放在 `Y` 窗口之后，是为了不让按键抖动挡掉串口升级；
+   默认**不做**"插卡就刷"，量产每次上电都刷一遍会把调试节奏毁掉。
+5. 读元数据（`fml_meta_load`），打印 `slot / btry / seq`；无效则按 A 槽、不做回滚。
+6. 读防降级下限（`fml_floor_load`），打印 `floor: vN (anti-rollback|unset|eeprom unreadable)`。
+7. 两槽逐一 `fml_image_check`，打印各自的 `v / build / size / crc / sig` 或 `invalid`；
+   校验通过但 `img_ver < floor` 的槽额外打印 `below floor vM, rejected` 并按无效处理。
+8. 选槽（见下），`btry+1` **先落盘再跳转**，然后蓝灭、绿亮 300 ms、`fml_jump_to_image(槽基址)`。
+9. 两槽都无效 → 恢复模式：红灯常亮 + 蜂鸣每秒 1 声，同时跑串口命令行（见 8.3），随时可 `upgrade` / `bootup`。
+
+选槽规则（`apl/boot_main.c`）：
+
+| 情况 | 动作 |
+| --- | --- |
+| 生效槽校验通过，`btry < 3` | 继续用该槽，`btry+1` |
+| 生效槽校验通过，`btry ≥ 3`，另一槽可用 | **回滚**到另一槽，`btry` 清零后再 +1 |
+| 生效槽校验通过，`btry ≥ 3`，另一槽也坏 | 留在原槽并把 `btry` 清零（避免两槽互踢的无限重启） |
+| 生效槽校验失败，另一槽可用 | 切到另一槽 |
+| 两槽都失败 | 恢复模式 |
+
+`btry` 的另一半在 runtime：`bsl_ota_mark_boot_ok()` 在 `osl_init()` 通过后清零。
+没有这一半，正常系统跑三次就会被判"起不来"而回滚。
+
+## 6. 升级通道
+
+四条通道，**落盘与校验共用同一套代码**（`bsl_flash` + `fml_image_check_vec`），
+区别只在"字节从哪来"：
+
+| 通道 | 触发 | 载体 | 适用 |
+| --- | --- | --- | --- |
+| 串口 YMODEM | 上电 400 ms 内 `Y` / `B`，或恢复模式 `upgrade` / `bootup` | USART1（默认）或 USART3 | 开发期、产线治具、现场无卡 |
+| **SD 卡**（v1.6） | 恢复模式 `sdupdate a\|b\|boot`，或上电按住 KEY1 | 板上 J28 microSD（SDIO 1 位） | 现场维护、批量刷机、无上位机 |
+| **USB**（v1.8） | 恢复模式 `usbup a\|b\|boot`（先发 `R` 进命令行） | 板上 J83 micro-USB（OTG_HS + 片内全速 PHY，CDC-ACM） | 手边只有一根 USB 线、没有 USB 转串口 |
+| boot 自身 OTA | 以上两条通道都支持 `boot` 目标 | 暂存区 S4 | 现场升级 bootloader |
+
+### 6.1 串口升级（YMODEM-1K）
+
+- 通道：**USART3 可切换**。默认 USART1（PA9/PA10），`build.ps1 -Uart 3` 构建的固件用 USART3（PC10/PC11，
+  AF7）。PC10/PC11 是 SDIO 的 D2/D3，本板 SD 卡只跑 1 位模式（只用 D0），所以 **USART3 与 SD 卡可以同时用**；
+  只有把 SD 改成 4 位模式才会撞车。波特率固定 115200 8N1，与日志同一路。
+- 切换点只有一处：`bsl/bsl_board.h` 的 `BSL_LOG_UART`（1 或 3），`bsl_uart.c` 按它选外设/引脚/时钟，
+  `stm32f4_regs.h` 里补了 `RCC_APB1ENR_USART3EN`。日志与升级口**必须**是同一路：
+  升级时看不到日志等于瞎调。
+- 触发：上电 400 ms 窗口内收到 `Y`（app 升级）或 `B`（boot 自身升级），恢复模式下随时可用。
+- 目标：app 包写**非生效槽**（当前槽能跑）/ 原地重写（当前槽本来就坏）；boot 包固定写暂存区 S4。
+- **协议传的是"整包"（128 B 头 + payload），boot 不再自己造头**——这是 v1.5 的破坏性变更：
+  签名必须由打包端算，boot 现场造头等于把签名作废。旧流程发的裸 bin 与 v1 包一律被拒。
+- 流程：擦目标区 → 发 `C` → 收块 0（文件名 + `size ver build`，`size` 是**整包字节数**）→
+  把收到的字节**从目标区起始地址原样写入**（第 0 块就含 128 B 头）→ EOT 握手 →
+  `fml_image_check_vec()` 做 magic/MSP/Reset 范围/CRC32/验签的**整体**校验 → 写元数据 → 软复位。
+- 参数：1024 B 包、单字节 3 s 超时、起始等待 60 s、坏块/乱序最多重发 10 次。
+- 失败处理：原槽镜像仍在就直接跳回去，不让板子留在升级态；两槽都没有才进恢复模式。
+
+上位机脚本 `scripts/ota-send.ps1`（Windows 原生 `System.IO.Ports.SerialPort`，不需要装 pyserial）：
+
+```powershell
+# app 升级：先点脚本，再按 RESET（脚本会连发 3 s 的 'Y' 撞那个 400 ms 窗口）
+.\scripts\ota-send.ps1 -Port COM6 -Bin ..\build\update.bin
+# 写 B 槽的镜像（链接在 0x08080080）
+.\scripts\ota-send.ps1 -Port COM6 -Bin ..\build\update-b.bin
+# boot 自身升级：-Target boot 会改发 'B'，并默认取 build\boot_update.bin
+.\scripts\ota-send.ps1 -Port COM6 -Target boot
+```
+
+`-Bin` 现在可以省略（按 `-Target` 取默认包），报错文案也从"COM 口没响应"变成了
+"本固件选定的升级口没有响应"——因为升级口可能是 USART3。
+
+### 6.2 SD 卡升级（v1.6 裸块，v1.7 文件优先）
+
+**两种包来源，运行期自动选，上层完全不感知**：
+
+| 来源 | 条件 | 怎么放包 |
+| --- | --- | --- |
+| **文件（首选，v1.7）** | 卡是 FAT32 且根目录有 8.3 名 `UPDATE.BIN` / `BOOT.BIN` | 在电脑上把包改名拖进卡根目录即可 |
+| 裸块（回退，v1.6） | 卡不是 FAT32，或根目录没有上述文件 | 按块写：`seek=2048` |
+
+`fml_fat32.c` 只做"只读 + 根目录 + 8.3 名"：不写、不建目录、不认长文件名（LFN 项跳过）、
+不认 exFAT、不进子目录。理由很实际——现场只需要"把包拷进去"，不需要在卡上做文件管理；
+而 exFAT 要多写一套目录项与簇位图，收益只是"大于 32 GB 的卡能直接拷"，不值这个预算。
+
+裸块回退沿用 v1.6 的约定（`boot/fml/fml_sdupdate.h` 的 `FML_SD_PKG_LBA`，默认 **2048**，即 1 MB 偏移）：
+
+| 偏移 | 内容 |
+| --- | --- |
+| LBA 2048 起 | `update.bin` 整包原样（128 B 头 + payload），连续存放 |
+| 其它区域 | 文件模式下由 FAT32 管理；裸块模式下 boot 不看 |
+
+写卡两种办法，任选：
+
+```powershell
+# A. 文件模式（推荐）：格式化成 FAT32，把包改名拷进根目录
+Copy-Item boot\build\update.bin E:\UPDATE.BIN
+Copy-Item boot\build\boot_update.bin E:\BOOT.BIN
+
+# B. 裸块模式：仓库自带脚本，先 -List 认盘、默认只 -DryRun，真写要 -Yes + 管理员
+boot\scripts\sdcard.ps1 -List
+boot\scripts\sdcard.ps1 -Disk 2 -Bin boot\build\update.bin -Yes
+# 等效裸命令（\\.\PhysicalDriveN 是物理盘，写错盘会毁数据）
+dd if=boot\build\update.bin of=\\.\PhysicalDriveN bs=512 seek=2048 conv=notrunc
+```
+
+流程（`fml_sdupdate.c`，与串口通道共用校验）：
+
+1. `bsl_sd_init()`：开 PLL48（只开 PLL、不改 SW，系统仍是 HSI 16 MHz）→ 400 kHz 认卡 →
+   12 MHz 跑数据。1 位模式，只用 CLK(PC12)/CMD(PD2)/D0(PC8)。
+2. 认定来源：先 `fml_fat_mount()`（先试整盘即 FAT32，再按 MBR 分区表试分区）+
+   `fml_fat_open()` 找 `UPDATE.BIN`（boot 包找 `BOOT.BIN`，找不到互相退让）；
+   都不成立就回到 `FML_SD_PKG_LBA` 读裸块。日志会打出 `from UPDATE.BIN` / `from LBA 2048`。
+3. 读第一个块取 128 B 头：`magic` / `hdr_ver==2` / `size>0` / 包头+payload 装得下目标区 /
+   不越过卡尾（文件模式下比的是文件长度）。任何一条不满足立刻退出，**不动 Flash**。
+4. **先核 Reset 向量再擦**：包头后面 4 字节就是 payload 的 Reset 地址，必须落在目标区范围内。
+   这一步专门挡"把 `BOOT.BIN` 敲成 `sdupdate a`"——擦除不可逆，必须在擦之前拦下。
+5. `img_ver < floor` → 拒绝（插卡刷旧版就是回滚漏洞，必须挡）。
+6. 暂存区目标还要查 WRP：S4 被写保护时直接报错，不浪费一次 64 KB 擦除。
+7. 先**整段擦完**目标扇区，再逐块"读卡 → 写 Flash"。不能边擦边读：一次擦除（最大 128 KB 扇区）
+   要 1~2 s，会把 SD 读打断，而且擦除期间取指被 Flash 拉停，SDIO 时序余量会变得很糟。
+8. 写完 `fml_image_check_vec()` 从 Flash 回读做 CRC32 + HMAC-SHA256 验签 + Reset 落点检查。
+9. app 目标 → `fml_meta_switch_slot()` 后复位；boot 目标 → `fml_bootota_set_pending()` 后复位，
+   真正的 S0-S3 搬运仍由下次上电的 `boot_guard` 完成。
+
+CLI（恢复模式）：
+
+```
+sd                      # 卡类型 / 容量 / 来源（file UPDATE.BIN 或 raw LBA 2048）/ 包信息（只读）
+sdupdate a              # 把卡上包写进 A 槽
+sdupdate b              # 写 B 槽
+sdupdate boot           # 写 boot 暂存区（下次上电搬运）
+```
+
+失败码（`fml_sd_strerror`）：`no card` / `bad package header` / `package too big` /
+`card read failed` / `VDD too low` / `flash erase failed` / `flash write failed` /
+`crc/signature mismatch` / `below anti-rollback floor` / `target write-protected`。
+失败时日志会给出具体阶段，且**另一槽不会被碰**，能跑就回落过去。
+
+耗时参考（12 MHz 1 位、逐块 CMD17）：**约 0.6 ms/块**读卡 + Flash 逐字节编程（PSIZE x8，约 16 µs/字节）
++ 末尾整体验签。24 KB 的 app 包约 1 s 量级，384 KB 满槽约 10 s 量级——**主要成本在 Flash 编程，不在卡**。
+
+
+### 6.3 USB 升级（v1.8，CDC-ACM）
+
+把板上的 micro-USB（J83）当一条**虚拟串口**用，YMODEM 协议、擦写、验签、灯语、元数据切换
+全部复用 6.1 那套，`fml_ota.c` 里只多了一个"字节从哪来"的开关（`fml_ota_set_link`）。
+
+为什么是 CDC-ACM 而不是 DFU：
+
+| 方案 | 上位机要什么 | 结论 |
+| --- | --- | --- |
+| **CDC-ACM**（采用） | Win10/11 自带 `usbser.sys`，插上就是一个 COM 口，现成 `scripts/ota-send.ps1` 一行不改 | ✅ |
+| DFU | 要装 `dfu-util` + Zadig 换驱动，或 STM32CubeProgrammer；还要另定地址映射 | ❌ 预算和体积都不值 |
+
+硬件事实（来自原理图与参考工程，**不是猜的**）：
+
+- J83 的 D-/D+ 走 **PB14/PB15（AF12 = OTG_HS_DM/DP）**；`PA11/PA12` 在本板上是液晶的 R4/R5，**不接 USB**。
+- VBUS 感知脚 PB13 被 NAND R/B 与 WIFI_EN 占着 → 必须 `GCCFG.NOVBUSSENS=1`，插拔状态改看 `GOTGCTL`。
+- 只能用 **OTG_HS 核 + 片内全速串行 PHY**（`GUSBCFG.PHYSEL=0`），`FDMOD=1` 强制设备、`TRDT=9`。
+
+时钟：USB 全速要 48 MHz ±0.25%，HSI（±1%）不够。`bsl_board_usb48_init()` 起 **HSE 25 MHz →
+M=25/N=192/P=2/Q=4 → 48 MHz**，`SW` 仍指 HSI，**系统主频、UART 分频、SysTick 一个都不动**。
+
+> ⚠️ **USB 与 SD 不能同时开**：SD 通道的 PLL48 是 HSI 推的，USB 要 HSE 推的 48 MHz，
+> 同一组 PLL 寄存器。谁后起谁占，所以 `usb` 命令只读状态、不启动设备。
+
+实现取舍（`bsl/bsl_usb.c`）：
+
+- **全轮询**：不开 OTG 中断、不用 DMA。恢复模式本来就是"每 tick 取一个字节"，轮询语义天然对齐。
+- 端点：EP0 控制 + EP1 批量双向（64 B）+ EP2 中断通知（描述符里有，但恒 NAK）——
+  `usbser.sys` 要求 CDC 描述符带通知端点，缺了会装不上驱动。
+- 类请求只实现 `SET/GET_LINE_CODING`、`SET_CONTROL_LINE_STATE`、`SEND_BREAK`，其余一律 STALL。
+- VID/PID = **0x0483 / 0x5740**（ST 虚拟串口的惯用值，Windows 驱动匹配率最高）。
+- 描述符字符串里带 `stm32-freertos` / `429 板 bootloader CDC` / `F429BOOT0001`（设备管理器里能认出是谁）。
+- **日志永远走串口**：USB 那条链路上只有 YMODEM 的握手字节，掺日志会把上位机解析搞乱。
+
+本板上两个**必须记住的寄存器坑**（都是实测，注释也写进代码了）：
+
+| 现象 | 真相 | 处理 |
+| --- | --- | --- |
+| `GRSTCTL.CSRST` 置 1 后永不自清，之后所有 OTG 寄存器读回全 0 | 本板 OTG 核的软复位不收敛（备份工程 V269/V270、本工程 V1.8 各测一次，恒为 `0x80000001`） | **不写 CSRST**，直接用系统复位留下的复位态 |
+| `GRSTCTL.RXFFLSH/TXFFLSH` 同样可能挂住 | FIFO 在系统复位后本来就是空的 | 清 FIFO 降级为"尽力而为"（20 ms 上限），不挡后续初始化 |
+| `GCCFG.PWRDWN=1` 时设备不枚举 | 本板上这一位=1 是**掉电**，D+ 拉不起来 | 明确清 0，只留 `NOVBUSSENS` |
+
+上层用法：
+
+```powershell
+# 1) 进恢复命令行：上电 400 ms 内发 R（脚本里连发即可），或在板子已砖时自动进
+# 2) 起 USB 设备（8 s 等主机枚举）
+boot> usbup a          # 也支持 b / boot；boot 目标走暂存区+复位搬运
+[usb] starting cdc device (48 mhz from hse) ...
+[usb] enumerated: host shows a new COM port
+# 3) 在 PC 上找到新增的 COM 口，发包（-NoTrigger：触发已由 usbup 完成，不再发 'Y'）
+.\scripts\ota-send.ps1 -Port COM7 -NoTrigger
+```
+
+`usbup` 的失败态是可执行的：`no-clock`（HSE 没起）/ `wait-host`（线没插）/ `core`（核没响应），
+失败会 `bsl_usb_stop()` 收摊后回命令行，不把板子留在半开状态。
+
+已验证 / 待验证：台架上 `usb`、`usbup a|b` 实机跑通——HSE→48 MHz 启动、OTG 核初始化、
+`wait-host` 超时返回、失败收摊、随后正常启动链全部正常；**PC 侧枚举与整包传输还没有插线验过**
+（J83 未连 PC，见 §10）。
+
+## 7. 时钟与依赖
+
+- 系统时钟只用 **HSI 16 MHz**，`RCC_CFGR.SW` 永远指向 HSI、不依赖外部晶振（板载 HSE 为 25 MHz，
+  本 bootloader 有意不用）；Flash 16 MHz 下 0 等待周期。`bsl_time_ms()` 与蜂鸣节拍都按 16 MHz 计算。
+- **v1.6 的例外**：SDIO 的内核时钟固定是 PLL48CK，所以 `bsl_board_pll48_init()` 会把 PLL 跑起来
+  （M=16/N=192/P=2/Q=4 → VCO 192 MHz、Q 分频 48 MHz），但**只开 PLL、不改 SW**——
+  主频仍是 16 MHz，UART 分频、SysTick、所有超时常数一个都不用动。这是"加 SD 卡不影响既有代码"的关键前提。
+- **v1.8 的例外**：USB 全速要准确的 48 MHz，`bsl_board_usb48_init()` 用 **HSE 25 MHz** 推
+  （M=25/N=192/P=2/Q=4），同样**只开 PLL、不改 SW**。它和 SD 那条 PLL48 抢同一组寄存器，
+  所以两者互斥（`usb` 只读状态；`usbup` 会先把旧 PLL 关掉再按 HSE 重配）。
+  OTG_HS 的时钟门在 **`RCC_AHB1ENR` bit29**，不在 AHB2——写错位置会读回全 0。
+- µs 级延时用 `DWT->CYCCNT`（`DEMCR.TRCENA` + `DWT_CTRL.CYCCNTENA`，不需要接调试器），
+  给 SD 认卡命令超时用；毫秒级仍走 SysTick。
+- 自写最小寄存器头（`bsl/stm32f4_regs.h`），不依赖 CMSIS / HAL / 标准外设库。
+- EEPROM 用位操作 I2C（开漏 + 板上 4.7K 上拉），不引入硬件 I2C 外设：
+  数据量只有 24 字节，硬件 I2C 的总线卡死恢复代码比重还大。
+
+## 8. 启动安全与可靠性
+
+细节与验收见 `docs/reqs/boot-safety.md`（REQ-SAFE-001）：
+
+1. **boot 区写保护**：`scripts/protect.ps1` 有三个档位——
+   `-Action enable` 保护 S0-S4（app 跑飞误擦 boot 会得到 `WRPERR`，但 boot 自更新也一起废掉）；
+   `-Action run` 只保护 S0-S3 运行区（**推荐**：运行区锁死，暂存区 S4 留作升级通道）；
+   `-Action disable` 解除。boot 自己不修改选项字节，只在启动时读 OPTCR 报一句状态。
+2. **IWDG 正常运行归 app**：boot 正常路径不启动 IWDG，`fml_jump_to_image()` 也不碰它；
+   唯一例外是故障驻留环（`bsl_wdt_start_fault()`，6 s 不喂，靠复位收场，v1.10）。
+3. **复位源先说清楚**：读 `RCC_CSR` 打印 `reset cause: por|pin|iwdg|wwdg|sft|bor`，随后清标志。
+
+### 8.1 PVD 擦写闸门（v1.4）
+
+擦一个 128 KB 扇区要 1–2 s，这期间掉电会在目标槽留下半个镜像——A/B 双槽 + `btry` 防不住这个场景
+（两槽都可能被写坏，`btry` 只能判"起不来"，判不出"为什么起不来"）。
+
+- 阈值 **2.7 V**（`PWR_CR` PLS=5），`bsl_pvd_init()` 在 `bsl_time_init()` 之后开 PVDE。
+- 检查点：擦除扇区**前**、写循环里**每 256 B** 各查一次 `PWR_CSR.PVDO`。
+- 低压命中 → `bsl_flash` 返回 **-3**（-1 参数错、-2 硬件超时/错误），`fml_ota` 立即放弃整段升级并打印
+  `[ota] abort: VDD below PVD threshold`，不写元数据、不切槽。
+- **不做**掉电中断 + 数据抢救：boot 没有需要保存的运行态，中止擦写已经够用（REQ-SAFE-001 Q2）。
+- 未启用 PVD（`bsl_pvd_enabled()==0`）时 `bsl_pvd_ok()` 一律返回 1——宁可没有闸门，也不能因为 PVD 建立失败卡死启动。
+
+### 8.2 panic 现场记录（v1.4）
+
+runtime 崩溃时把现场写进 EEPROM，boot 下次上电打印出来，解决"复位后只剩 `reset cause: iwdg`"。
+
+- 位置：EEPROM **0xE0** 起 32 B（与元数据 0x00/0x80 不重叠，`tools/check_parity.py` 守门）。
+- 字段：`magic | kind | slot | count | pc | lr | cfsr | hfsr | rsvd | crc16`；CRC16-CCITT 覆盖前 28 B。
+- `kind` 0–8：HardFault / MemManage / BusFault / UsageFault / Assert / Panic / IRQ / Stack / Heap。
+- 写入方：runtime `apl/main/app_panic.c` 实现 `osl_panic_hook()`，写完记录 → 排空串口 → `HAL_NVIC_SystemReset()`。
+  复位后 boot 打印 `last panic:` 并把 `btry+1`，第 3 次触发回滚——这是"A/B 槽自动救回来"的闭环。
+- 两步提交：先写 body（`magic` 字段为 0），再补 `magic` 与 `crc16`；掉电只留一条 `magic=0` 的半记录，读侧直接判无效。
+- boot 侧打印后 `fml_panic_clear()` 清掉，避免同一条记录反复报。
+
+### 8.3 恢复模式串口命令行（v1.4）
+
+`boot_recovery_enter()` 不再只认一个 `Y`，而是跑一个逐字符喂入的 shell（`apl/boot_cli.c`，`CLI_LINE_MAX=48`）：
+
+| 命令 | 作用 |
+| --- | --- |
+| `help` | 列出命令 |
+| `info` | 版本 / PVD 电压 / EEPROM 在位 / 元数据 / floor / 两槽校验结果（含 `sig=ok\|none`）/ 最后一条 panic |
+| `slot a\|b` | `fml_meta_switch_slot()` 手动指定生效槽 |
+| `clear` | 清元数据（两份副本都写 0） |
+| `floor` | 查防降级下限 |
+| `floor <n>` | 把下限提到 `n`（拒绝 `n` 大于两槽最高有效版本，避免一键自锁） |
+| `floor 0` | 清除下限 |
+| `sig` | 重算并打印两槽的验签结果 |
+| `bootup` | 进 boot 自身升级（收包到暂存区 → 置 pending → 复位） |
+| `bootinfo` | 看暂存区 boot 包与 pending 记录 |
+| `bootclear` | 清 pending 记录（放弃已暂存的 boot 升级） |
+| `panic` / `pclear` | 查看 / 清除 panic 记录 |
+| `sd` | 看 SD 卡类型、容量、包来源（文件 / 裸块）与包信息（只读，v1.6，v1.7 加来源行） |
+| `sdupdate a\|b` | 把卡上的整包写进 A/B 槽，写元数据后复位（v1.6） |
+| `sdupdate boot` | 把卡上的 boot 整包写进暂存区并置 pending（v1.6） |
+| `usb` | 只看 USB 设备状态 / 协商速率 / 收发包数（**不启动**，见 6.3 的互斥说明） |
+| `usbup a\|b` | 起 USB CDC 虚拟串口，用 YMODEM 把整包写进 A/B 槽（v1.8） |
+| `usbup boot` | 起 USB CDC，把 boot 整包写进暂存区并置 pending（v1.8） |
+| `upgrade` | 进 app 的 YMODEM 接收 |
+| `faulttest` | 自检：立刻武装 IWDG 并 1 Hz 鸣叫，约 6 s 后看门狗复位（验证"响到复位"这条规则，v1.10） |
+| `reboot` | 软复位 |
+
+- 只提供**只读或低危**命令，不提供"擦某扇区""写裸 Flash"——恢复模式已经是最后一道防线。
+  `floor <n>` 与 `bootup` 是仅有的两个会改 Flash/EEPROM 状态的命令，前者有上界保护，后者走完整校验。
+- 设计成状态机而非阻塞读行：恢复循环每 tick 只取一个字符，红灯常亮 + 蜂鸣每秒一声的节奏不受影响。
+- 快捷 `Y`/`y` 仍然有效，直接进 app 升级；`B`/`b` 进 boot 升级。
+
+正常上电、A 槽有镜像时的日志：
+
+```
+===== stm32f429 bootloader v1.6 =====
+[boot] reset cause: por
+[boot] pvd: 3290 mV, ok
+[boot] warn: boot sectors S0-S4 not fully write-protected
+[boot] run
+[boot] meta: slot=A btry=0 seq=7
+[boot] floor: v2 (anti-rollback)
+[boot] slot A: v3 build=0x6B7E1D42 size=23688 crc=0x953FE55D sig=ok
+[boot] slot B: v2 build=0x5A11C3F0 size=22104 crc=0x1C9E77B4 sig=ok
+[boot] boot slot A attempt 1/3
+[boot] jumping to slot A
+```
+
+SD 卡升级（恢复模式 `sdupdate b`，卡上包比当前槽新）：
+
+```
+boot> sdupdate b
+[sd] target slot B @0x08080000
+[sd] package v4 payload=24896 crc=0x8D31A0C5
+[sd] 16384/25024 B
+[sd] 25024/25024 B
+[sd] done, rebooting into slot B
+```
+
+卡不在位 / 包头不对（两种情况都不动 Flash）：
+
+```
+boot> sd
+  card    : absent
+boot> sd
+  card    : sdhc/sdxc blocks=15523840 (~7580 MB, 1-bit mode)
+  package : bad package header
+```
+
+被下限拦下的槽：
+
+```
+[boot] slot B: v1 build=0x2F0A9E11 size=19880 crc=0x77B1A2C8 sig=ok
+[boot] slot B: v1 below floor v2, rejected
+```
+
+崩溃过、被回滚时的日志：
+
+```
+[boot] last panic: kind=HardFault count=2 slot=A pc=0x08011A2C lr=0x08010F41 cfsr=0x00008200 hfsr=0x40000000
+[boot] boot slot A attempt 3/3
+[boot] rollback: A -> B
+```
+
+`slot X:` 那行是"板上跑的到底是哪一版"的唯一凭证（`sig=ok|none` 是签名状态）；
+`attempt n/3` 是回滚判据的现场读数。`warn` 那条在量产件上应该消失。
+
+
+### 8.4 防降级下限（floor，v1.5）
+
+需求 REQ-BOOT-012。CRC 与签名只能证明"包没坏、是我们签的"，证不了"这个版本还允许跑"——
+签名密钥泄露过一次、或者产线上被刷了旧版本，就需要一条**单调不回退**的版本底线。
+
+- 记录：EEPROM `0xC0` 起 12 B，`magic('FLOR') | ver_min | rsvd | crc16 | rsvd2`，CRC16-CCITT
+  覆盖前 8 B；写完立即回读逐字节比对，不一致返回 `-4`。
+- 生效点：两槽各自的 `fml_image_check` 通过后，若 `img_ver < ver_min` 则该槽置为无效并打印
+  `below floor vM, rejected`。**校验通过但低于下限**的槽不参与选槽、也不参与回滚。
+- **绝不自动提升**：自动把下限提到"刚跑过的版本"会把"新版本起不来 → 回滚旧槽"这条路锁死
+  （旧槽版本号必然低于新下限）。所以只能人工在恢复模式 `floor <n>` 提升，而且拒绝
+  `n` 大于当前两槽最高有效版本（打印 `refuse, no slot has vN (best vM)`）——
+  否则一条打错的命令就能把板子锁成只能进恢复模式。
+- 读不到记录（`-1`）视作下限 0，即未启用；读取失败（`-2`）也按 0 处理但日志会写
+  `(eeprom unreadable)`——安全策略上宁可少拦，也不能因为 EEPROM 坏了不启动。
+- 下限**不影响 boot 自己**：boot 包不看 floor，否则一次错误的 floor 会让 boot 也无法升级。
+
+### 8.5 镜像签名（HMAC-SHA256，v1.5）
+
+需求 REQ-BOOT-013。防的是"能碰到串口的人随手刷一个自己编的固件"，算法与密钥边界见 §3.1。
+
+- boot 侧：`fml_sign_verify(base, payload_size)`，返回 0 通过 / -1 未签名 / -2 算法不支持 / -3 验签失败；
+  内部按 512 B 分块从 Flash 流式读，不占大缓冲（boot 只有 4 KB 栈 + 无堆）。
+- 校验链：`fml_image_check` 在 CRC32 之后验签，`FML_SIGN_REQUIRE=1` 时未签名镜像返回 `-8`。
+- 打包侧：`tools/mkupdate.py` 从 `fml_sign_key.h` 抠密钥、算 `HMAC(key, 头(sig 清零)+payload)`，
+  并把 `sig_alg=1 / sig_len=32` 写进头；`pack.ps1` 打完后**强制 `--dump` 自检**，
+  签名不对在 PC 上就失败，不会等到板子上才发现。
+- 正确性验证方式：本机没有宿主机 C 编译器，SHA-256/HMAC 用 `verify_sha.py`
+  把 `fml_sha256.c` 里的 `k_k[64]` 与初始 h 抠出来，按 C 的控制流等价复刻后与
+  Python `hashlib`/`hmac` 对拍（长度 0..199 全覆盖 + 255/256/511/512/1000/5000/100000，
+  key 长度 1/4/32/63/64/65/100 × 报文 0/1/55/56/63/64/65/1000/5000），全部通过。
+- 边界（必须写清楚）：对称密钥在固件里可被读出，所以它防**伪造包**，不防**提取密钥**；
+  真要做到后者需要 RDP + 安全启动，不在本期范围。
+
+### 8.6 boot 自身 OTA（v1.5）
+
+需求 REQ-BOOT-014。没有它，改一次 boot 就得把板子拆下来接 SWD——现场设备等于不可维护。
+
+**为什么必须"暂存 + 重启再搬"**：擦 S0 时 CPU 正在从 S0 取指，擦完自己就没了。
+所以收包先落 S4，真正的搬运压缩成一段**不依赖 Flash** 的 RAM 常驻代码，在启动最早期执行。
+
+- 状态记录：EEPROM `0xD0` 起 8 B `magic('PEND') | ver | crc16`，CRC 覆盖前 6 B。
+- 收包：`fml_bootota_receive()` 把整包写到 `0x08010000`，用
+  `fml_image_check_vec(base, size, &info, 0x08000000, 0x08010000)` 校验——
+  **Reset 必须落在运行区而不是暂存地址**，这是 boot 包与 app 包最大的区别。
+  暂存区若被写保护（`protect.ps1 -Action enable`），会先打印明确提示再返回失败，
+  而不是等擦除报一个笼统的错误。
+- 启动闸门 `fml_bootota_boot_guard()`：
+
+| 情况 | 动作 |
+| --- | --- |
+| 无 pending 记录 | 正常启动 |
+| 暂存区包校验失败 | 清记录 + 告警 + 正常启动（坏包不能把板子拖住） |
+| 运行区 CRC 已等于暂存 payload | 说明上次搬运成功、只是没清记录 → 清记录 |
+| 运行区被写保护 | **保留**记录 + 提示先 `protect.ps1 -Action disable` |
+| 其余 | 关中断，调 RAM 拷贝器 |
+
+- RAM 拷贝器 `fml_bootota_copy_ram()`：`__attribute__((noinline, section(".ramfunc")))`，
+  自己实现 unlock / 擦 S0-S3 / 32 位编程 / 回读比对，**只用寄存器和立即数，不调用任何
+  Flash 里的函数**（`nm` 可验：`fml_bootota_copy_ram` 在 `0x200006FC`）。成功后置
+  `SCB->VTOR = 0x08000000`、`msr msp`、`bx pc` 直接进新镜像，**不返回**。
+  失败返回 `0xE1` 电压低 / `0xE2` 擦除错 / `0xE3` 写错 / `0xE4` 回读不一致。
+- `.ramfunc` 的落地方式：链接脚本新增 `>RAM AT> FLASH` 的段与 `_sramfunc/_eramfunc/_siramfunc`，
+  `startup_stm32f429xx.s` 在 `.bss` 清零之后做一次拷贝。**不能**用 `section(".data")`：
+  实测会触发 `dwarf line number information for .data ignored` + `.LVU* undefined symbol` 编译失败。
+- 调用点还有一个链接器副产物：`__fml_bootota_copy_ram_veneer @0x080032E8`（BL 超出 ±16 MB 长跳范围），
+  它在擦除**之前**就被执行，安全。
+- **掉电窗口（不可消除）**：关卡"擦掉 S0 之后、写满之前"掉电，运行区就是半成品，只能接 SWD 恢复。
+  F429 的双 bank 是**选项字节 `DB1M` 可选项**（1 MB 型号专用，RM0090 Table 17），不是硬件缺失；但复位向量永远从 bank1 的 `0x08000000` 取，而 boot 运行区 S0-S3 就在 bank1，擦 S0 时无法从该 bank 取指，切双 bank 也消不掉这个窗口（详见 §10 与 roadmap P3）。产品侧的兜底仍是"升级时保证供电"。
+  这是接受该项需求时明确拍板的代价。
+
+
+
+### 8.7 v1.6 代码审查与缺陷修正
+
+对 `boot/` 全部 23 个源文件做了一轮缺陷审查（分层逐层看：bsl 外设 → fml 策略 → apl 流程），
+修掉 7 处，全部落在"打包/收包/跳转"这三条最容易出错的边界上：
+
+| # | 位置 | 缺陷 | 触发条件 | 修正 |
+|---|------|------|----------|------|
+| 1 | `fml_image_check_vec` | 长度判定写成 `hdr->size + 128 > region`，32 位加法回绕 | 擦到一半的 Flash 或卡上坏头读出 `0xFFFFFFxx`，反而"装得下"，随后 CRC32 在 4 GB 地址空间里跑一遍 | 改成减法 `hdr->size > region - 128`，并加 `size >= 8` 下限（小于 8 时 MSP/Reset 已经读到 payload 之外） |
+| 2 | `fml_ota_receive` | 上界写成 `img_size > tgt->size`，少减了 128 B 头长 | 包声明 payload 恰好等于槽容量 → 尾部 128 B 写进**下一个槽的包头**（槽 A 末尾就是槽 B 起始） | 改成 `img_size > tgt->size - 128` |
+| 3 | `fml_sdupdate` | 同一类回绕：`total = 128 + hdr.size` 先加再比 | 卡上坏包，`total` 回绕后通过容量检查，接着按回绕值逐块读卡 | 先按减法判 payload 上界，再算 `total` |
+| 4 | `boot_cli_feed` | 用 `s_line[5]` / `&s_line[9]` 直接取参数 | 只敲 `slot` 或 `sdupdate` 就回车 → 下标越过字符串结尾，读到上一行残字符，命令被派发成别的意思 | 新增 `cmd_split()` 统一拆"命令名 + 参数"，参数用 `arg_is()` 整串比对（`sdupdate bogus` 不再当成 boot 升级） |
+| 5 | `bsl_sd_init` | 认卡失败只清软件状态，`CLKCR/POWER` 留着 | 失败后重试（`sd` 命令敲两次）时卡可能停在上一次的传输态，第二次 CMD0 也救不回来 | 失败路径先 `CLKCR=0` 再 `POWER=0`；读块错误时作废"已认卡"缓存，拔插卡后能重新认 |
+| 6 | `fml_jump_to_image` 的所有调用点 | 直接跳转不经过复位，boot 为 SD 卡打开的 PLL48 与 SDIO 时钟原样被 app 继承 | SD 升级失败回落到旧槽时跳转，app 看到的不是复位默认 RCC 状态 | 新增 `bsl_sd_deinit()` + `bsl_board_pll48_off()`，三个跳转点统一走 `release_before_jump()` |
+| 7 | `boot_main` 第 6 步 | 只灭蓝灯就点绿灯 | 前面 boot 包升级失败点亮过红灯 → 红绿同亮，看起来像"半成功" | 跳转前 `bsl_led_all_off()` 再点绿灯 |
+
+验证（本机已完成）：两个 UART 变体均 0 error 0 warning（`text 27132 / boot.bin 27148 B`，41.4%）、
+`check_parity.py` 通过、`pack.ps1 -Target boot` 出具 `size=27148 sig=OK`；FAT32 解析器另有 host 单测（§8.9）。
+第 1～3 条的判定改动用穷举对照表验证过：`0xFFFFFF90`、`0xFFFFFF80`、`size=0`、`size=4`
+在旧写法下"通过"、新写法下"拒绝"；`payload = 0x70000`（等于槽容量）旧写法落盘末端 `0x08080080`
+——正好压掉槽 B 的包头，新写法拒绝。
+
+### 8.8 实机刷机验证（第一次上板，2026-12-19）
+
+CMSIS-DAP（FireDAP-Pro，FW 2.0.0，Serial 3F5119D7615C39E0）连上后的实测数据：
+`SWD DPIDR 0x2ba01477`、`device id = 0x20036419`、`flash size = 1024 KiB`、
+`Single Bank 1024 kiB STM32F42x/43x/469/479`、`flash 'stm32f2x' found at 0x08000000`。
+
+烧写序列（经 OpenOCD 脚本执行，三处全部 `** Verified OK **`）：
+
+| 顺序 | 内容 | 地址 | 结果 |
+|---|---|---|---|
+| 1 | `stm32f4x mass_erase 0` | 整片 | 通过 |
+| 2 | `boot.bin` 27148 B（v1.9，64 KB 运行区） | `0x08000000` | Verified OK |
+| 3 | `update.bin`（A 槽，payload 24444 B） | `0x08020000` | Verified OK |
+| 4 | `update-b.bin`（B 槽） | `0x08080000` | Verified OK |
+
+串口（USART1 / COM6 / 115200 8N1）实测完整启动链：
+
+```
+===== stm32f429 bootloader v1.6 =====
+[boot] reset cause: pin|sft
+[boot] warn: boot sectors S0-S4 not fully write-protected
+[boot] pvd: 2700 mV, ok
+[boot] meta: slot=A btry=0 seq=3
+[boot] floor: v0 (unset)
+[boot] slot A: v7 build=0x6B260304 size=24444 crc=0x7A69CF0B
+[boot] slot B: v7 build=0x6B260306 size=24444 crc=0xF4378CA9
+[boot] boot slot A attempt 1/3
+[boot] jumping to slot A
+[HAL][bsl] board init: sysclk=168000000 Hz, vtor=0x08020080, uart=115200 8N1
+[HAL][core] kernel: FreeRTOS V11.1.0 (CM4F port)
+[HAL][core] kernel: tick=1000Hz heap=32768B
+[HAL][bsl] ota meta: boot ok, attempt counter cleared
+[HAL][bsl] [runtime] heartbeat 1..15, uptime 1000..15056 ms, ok
+```
+
+即：复位源识别、写保护自检、PVD、EEPROM 元数据双副本（`seq` 递增、`btry` 清零）、
+A/B 槽逐槽验签与 CRC、选槽、跳转、runtime 侧 `VTOR` 重设、FreeRTOS 调度、
+心跳节拍（1004 ms/次，与 1000 ms 配置相符）全部实物通过。
+
+上板同时暴露并修掉 3 处只在实物上才会现形的缺陷：
+
+| # | 位置 | 现象 | 根因 | 修正 |
+|---|---|---|---|---|
+| 1 | `bsl/bsl_time.c` | 打印到 `[boot] run` 之后彻底静默，灯光也不动 | 毫秒时基靠 SysTick 中断累加 `s_ms`；`PRIMASK=1` 时中断进不来，`bsl_time_delay_ms` 永远等不到 1 s | 时基改 `DWT->CYCCNT / 16000`（与中断无关），`bsp_time_init` 里 `cpsie i`；SysTick 只当参考计数器不开 `TICKINT` |
+| 2 | `runtime/bsl/bsl_board.c` | 跳转后无任何输出、红灯不亮，PC 停在 `main+0xa` 的 `b .` | `HAL_Init()` 内部已按 HSE 25 MHz 配到 168 MHz，bsl 又配一遍 HSI→PLL；第二次配置要关掉"正在当 SYSCLK 的 PLL"，HAL 等待超时返回错误，`bsl_board_init` 返回 -2 | 删掉 bsl 里那份重复的 `clock_config()`（时钟单一所有者 = HAL），只保留 `rcc_prepare()`：非复位默认态先 `HAL_RCC_DeInit()` |
+| 3 | `runtime/apl/main/app_main.c` + `hal/periph/src/hal_log.c` | `create led task failed` 后停机；日志多行粘成一行 | LED 任务栈 512 B < `configMINIMAL_STACK_SIZE`(256 字)=1 KB，被 `osl_task_create` 参数检查拒掉；`hal_log_mod_puts` 不补行尾 | 栈改 1536 B；`hal_log_mod_puts` 判末字符后补 `\r\n` |
+
+第 1 条无关调试手段，冷启动同样会踩：只要有人在 boot 期间执行过一次 `cpsid i` 且没恢复，
+整台设备就表现为"上电无反应"。第 2、3 条只在 `boot -> runtime` 热跳转 + 真实 FreeRTOS 配置下出现，
+纯静态审查与单元级验证都发现不了。
+
+调试期的一个注意点：`program <elf>` 会被 OpenOCD 的 ELF 段解析坑到（把文件偏移当
+`0x10000000` CCM 地址，报 `no flash bank found` + `Verify Failed`），烧运行区要用裸 `boot.bin`。
+
+### 8.9 FAT32 只读解析（v1.7）与它的 host 单测
+
+`fml_fat32.c` 与硬件无关：只吃一个"读 512 B 块"的回调，所以在 PC 上用真镜像就能把
+挂载、目录查找、簇链、越界全部跑一遍，不必上板。测试放在 `boot/tests/fat32_host/`
+（`make_fat32.py` 造盘 + `test_fat32.c`），详细用例见该目录 README。
+
+单测覆盖：MBR 分区盘、超级软盘（BPB 在 LBA 0）、LFN 项/已删除项/卷标/子目录项跳过、
+尾簇不满、非对齐与乱序读、越界必须报错、断链必须报 `cluster chain corrupt`、全零盘必须拒绝。
+
+**这套测试抓到两个真缺陷，都是"看着对、其实错"的那类**：
+
+| # | 位置 | 现象 | 根因 | 修正 |
+|---|---|---|---|---|
+| 1 | `fml_fat32.c` `chain_at` | 每个簇都返回上一簇，文件长度对、内容整段重复 | 顺序读用"上一簇"缓存加速，前进步数写成 `i = idx`，循环体一次都不执行 | 改成 `i = s_chain_idx`（缓存里存的是 idx-1 号簇） |
+| 2 | `fml_fat32.c` `name_eq` | 调用方传小写名就找不到文件 | 只把卡上那份折叠成大写，参数那份没折叠 | 两边都折叠再比 |
+
+第一个缺陷第一次跑测试时**没被发现**：当时的测试载荷用 `(i*31+7)&0xFF`，
+周期 256 而整簇错位是 4096（256 的整数倍），错位后字节完全一样，sha256 竟然也对得上。
+换成固定种子的随机流后立刻暴露。**"测试自己给出假绿"比没有测试更危险**，
+这也是现在这版 README 里专门留一条记录的原因。
+
+体积：`fml_fat32.c` 约 2.1 KB（`text`），两个 512 B 静态缓冲进 `.bss`（+1.1 KB），
+不占栈。上板后在 `boot.bin 27148 B / 41.4%` 的前提下仍余 **38.8 KB**。
+本模块已随新 boot 一起烧进板子并跑通完整启动链（§8.8 的链路在新固件上复现），
+但**还没插真实 SD 卡跑过一次文件升级**——这一步仍列在 `roadmap.md` 的待上板清单里。
+
+## 9. 构建与烧录
+
+```powershell
+cd boot
+.\scripts\build.ps1 -Uart 1                           # -> build\boot.elf / boot.bin（USART1 升级口）
+.\scripts\build.ps1 -Uart 3                           # 同上的 USART3 变体（只换升级/日志口）
+cd ..\runtime
+.\scripts\build.ps1 -Jobs 4                           # A 槽镜像 -> runtime.bin
+.\scripts\build.ps1 -Slot b -Jobs 4                   # B 槽镜像 -> runtime-b.bin
+cd ..\boot
+.\scripts\pack.ps1              # A 槽包：默认取 runtime.bin      -> update.bin
+.\scripts\pack.ps1 -Slot b      # B 槽包：默认取 runtime-b.bin    -> update-b.bin
+.\scripts\pack.ps1 -Target boot -Ver 6   # boot 自更新包：取 build\boot.bin -> boot_update.bin
+.\scripts\flash.ps1 -Mode all -DryRun                 # 先看要执行的 OpenOCD 命令
+.\scripts\flash.ps1 -Mode all                         # 全片擦除 + boot + B 槽镜像
+.\scripts\flash.ps1 -Mode a                           # 只换 A 槽（0x08020000）
+.\scripts\flash.ps1 -Mode b                           # 只换 B 槽（0x08080000）
+.\scripts\protect.ps1 -Action query|enable|run|disable   # boot 区写保护
+```
+
+`-Mode` 是 `all` / `boot` / `a` / `b`（`update` 已随 staging 取消）；`all` 默认用 `update-b.bin`。
+`pack.ps1 -Target boot` 会额外校验 Reset 落在 `0x08000000..0x08010000`，防止把 app 包当 boot 包打。
+
+**写保护与烧录的先后关系**：启用 WRP 后全片擦除会报 `WRPERR`，
+标准流程是"`disable` → 烧 → `run`"。用 `enable`（S0-S4 全保护）会让 boot 自更新失效，
+因为暂存区写不进去——这是两个档位存在的全部理由。
+
+改源文件时记得同时更新 `project/Makefile` 的 `SRCS` 与 `scripts/build.ps1` 的 `$Sources`。
+
+两侧共用的 EEPROM 布局（元数据 / floor / boot-pending / panic）与分区地址改完必须跑一次一致性检查：
+
+```powershell
+python boot\tools\check_parity.py    # 退出码 0=一致；1=差异，会打印是哪一项
+```
+
+它现在守的东西：区域不重叠、逐段不越 256 B、`CRC_SPAN <= REC_SIZE`、
+分区首尾相接（run+run_sz==stage、stage+stg_sz==A、A+a_sz==B、B 不越 1 MB）、
+以及 `mkupdate.py` 的 `HDR_SIZE`/`SIG_OFF` 与 C 侧 `fml_image_hdr_t` 对齐。
+
+当前 boot 体积（`-Uart 1`，v1.10）：`text 27472 B`，`boot.bin 27488 B`（运行区 64 KB 的 41.9%）；
+`-Uart 3` 变体 26084 B（v1.9 值，v1.10 只多 `bsl_wdt.c` + `faulttest`，约 400 B）。两者都是 0 error 0 warning
+（链接期用 `-Wl,--no-warn-rwx-segments` 消掉 `LOAD segment with RWX permissions` 噪音）。
+
+v1.6 的 SD 卡通道吃掉约 4.6 KB：`bsl_sd.c`（认卡 + 读块）+ `fml_sdupdate.c`（落盘 + 校验胶水）；
+§8.7 的缺陷修正再补 200 B，§8.9 的 FAT32 只读解析 +2.1 KB，v1.8 的 USB CDC 约 2.5 KB 代码
+（`-Os` 之后净增 680 B，因为全工程同时缩了 4.1 KB）。v1.9 把运行区扩到 64 KB 后**剩余约 38 KB**——下一轮若真要做
+"stub + DB1M + 分区重排"（运行区 32→48 KB），这点余量刚好够 ST 的 USB 栈以外的所有东西，
+但**装不下第二个协议栈**，这也是拒绝 DFU/网络栈的硬理由。
+
+### 9.3 v1.9 上板实测（64 KB 分区 + boot 自更新搬运）
+
+分区重排不是改几个宏就完事：**RAM 搬运器原来只擦 S0-S1 两个 16 KB 扇区**，运行区扩到
+S0-S3 后如果不跟着改，擦完前 32 KB 就往下写，S2/S3 里的旧内容会把新 boot 覆盖成半成品。
+本轮把擦除循环改成 `FML_BOOT_RUN_SECTOR_FIRST..LAST`，并用下面这条链路在板子上跑通：
+
+| 步骤 | 命令 | 实测输出 |
+| --- | --- | --- |
+| 1. 运行区留 v1.10（含 `bootpend`） | `flash.ps1 -Mode boot` | banner `bootloader v1.10` |
+| 2. 把 v1.11 整包直接写进暂存区 S4 | `openocd ... flash write_image erase boot_update.bin 0x08010000 bin` | `wrote 65536 bytes`，`verified 27280 bytes` |
+| 3. 进恢复 shell 置 pending | `R` → `bootpend` | `bootpend: stage v11 ok, pending set, rebooting` |
+| 4. 启动闸门搬 S0-S3 | —— | `[boot] boot-ota: pending v11` → `copying 27148 bytes from stage to run area ...` |
+| 5. 新 boot 起来 | —— | banner `bootloader v1.11` → `run area already updated, clear pending` → `jumping to slot A` |
+| 6. A/B 两槽 | `info` | `slot A @0x08020000 ok v9 ... sig=ok` / `slot B @0x08080000 ok v9 ... sig=ok` |
+
+为什么要加 `bootpend`：串口 YMODEM 的接收态只维持几秒的 `'C'` 握手，上位机脚本分两个进程
+接力几乎必然错过（本轮实测连续失败 4 次，报 `[ota] timeout waiting for sender`）。
+`bootpend` 把"暂存区已有合法包 → 置 pending → 复位"拆成一条命令，让 SWD/SD 写好 S4 之后
+可以立刻收尾；同时也把这次真正需要验证的搬运代码完整跑了一遍。
+
+顺带修掉两个真缺陷（都已上板复现 → 修复 → 复测）：
+
+1. `bsl_flash_wrp_run_area / _stage_area` 原来写成 `OPTCR & 掩码` 再和 `0x3/0xF/0xC` 比，
+   实际比的是 bit4..7（恒 0），于是**永远报"已保护"**，boot 自更新第一步就 `stage S4 is
+   write-protected` 失败（rc=`0xFFFFFFFE`）。现在统一 `(FLASH_OPTCR >> 16) & 0x1F` 再判。
+2. 运行区/暂存区尺寸从 `0x8000` 改 `0x10000` 后，`check_parity.py` 增加扇区表自洽校验
+   （逐区域核对"扇区跨度之和 == 声明 size"且"起始扇区累加 == 声明 base"），防止再次
+   出现"宏改了、扇区没改"。
+
+### 9.4 v1.10 上板实测（故障蜂鸣 → IWDG 复位，boot / runtime 同一逻辑）
+
+把"限时 30 s 静音"改成"响到看门狗复位"后，两条路径都在板子上跑过一遍（COM6 @115200）：
+
+| 路径 | 触发方式 | 实测输出 |
+| --- | --- | --- |
+| boot 故障态 | `R` 进 shell → `faulttest` | `[boot] fault test: beeping until watchdog reset (6 s)` → 约 6 s 后 → `[boot] reset cause: pin\|iwdg` + `[boot] note: watchdog reset` → 正常选槽、跳 A |
+| runtime 故障态 | 调试器把 `s_fault_code` 写 `0xDEADBEEF`（`mww 0x20000068`） | `runtime fault: code=0xdeadbeef, red led 1 Hz, beeping until wdt reset` → 心跳继续打 `FAULT 0xdeadbeef` 约 6 s → `reset cause: pin\|iwdg` → boot 重新跳 A、心跳恢复 `ok` |
+
+要点：IWDG 只在故障态武装且**不再喂**；boot 正常运行路径与跳转前都不碰它，所以
+"boot 开了狗、runtime 却被狗咬"这种事不会发生。运行期若要给 runtime 加常规喂狗，
+必须先把 IWDG 的启动权完全交给 runtime（另开一轮，不在本次范围）。
+
+## 10. 待确认 / 已知限制
+
+- **基础启动链已实物验证（§8.8，2026-12-19）**：CMSIS-DAP 烧写三区均 Verified OK，boot 打印、EEPROM 元数据、A/B 验签选槽、跳转、runtime FreeRTOS 与心跳全部通过。
+  仍未做实物验证的：YMODEM 串口升级、floor 手工提升、boot 自更新整链、SD 认卡与 SD 升级、写保护档位。
+- **USB 通道（v1.8）的验证边界**：台架验过 HSE→48 MHz、OTG 核初始化、`usb` 状态、`usbup` 的
+  `wait-host` 超时与失败收摊、以及 USB 会话结束后启动链/runtime 不受影响；
+  **PC 侧枚举成 COM 口、以及整包 YMODEM 传输未验**——需要把 J83 插到 PC 上跑一次
+  `usbup a` + `ota-send.ps1 -Port COMx -NoTrigger`。
+- **签名密钥目前是明文开发密钥**（`fml/fml_sign_key.h`），量产前必须替换；
+  且对称方案只防伪造、不防提取，真要防提取得上 RDP + 安全启动。
+- **boot 自更新的掉电窗口**（§8.6）无法消除，只能靠"升级时不断电"。
+- RDP 未启用：产线收尾脚本 `boot\scripts\provision.ps1`（`-Wrp run|enable|none` / `-Unlock` / `-Simulate` / `-Yes`）已就绪并在实机跑通模拟流程，但 level 1 会让 SWD 永久不可读，默认不置。PVD（8.1）、panic 记录（8.2）、恢复模式命令行（8.3）、
+  floor（8.4）、签名（8.5）、boot 自更新（8.6）、SD 卡通道（6.2）分别已在 v1.4 / v1.5 / v1.6 落地。
+- **SD 卡通道的限制**（v1.6 裸块 / v1.7 文件）：
+  - **只认根目录的 8.3 名**（v1.7）：`UPDATE.BIN` / `BOOT.BIN` 放在根目录即可；长文件名、子目录、exFAT 都不认，
+    这类卡要回到裸块写法（`seek=2048`）。卡不是 FAT32 时自动走裸块，无需改配置。
+  - **卡必须能被 SDIO 认到**：劣质卡/接触不良会报 `no card`。文件模式要求卡是 FAT32（FAT16 / exFAT 会 mount 失败并自动回落裸块）。
+  - **1 位模式**：只用 CLK/CMD/D0，D1/D2/D3 不接（D2/D3 留给 USART3）。所以带宽上限低，
+    满槽 384 KB 约 10 s 量级，其中大头是 Flash 逐字节编程，不是卡。
+  - **SDSC（≤2 GB）不承诺容量**：CSD v1 的容量字段本驱动不复刻，`blocks` 返回 0；
+    包长度检查退化为"只查目标区大小"。用 ≥4 GB 的 SDHC 卡没有这个问题。
+  - **文件升级尚未插卡实测**：FAT32 解析器已用 host 真镜像单测（§8.9）覆盖，新 boot 也已烧进板子跑通启动链，但"插卡 → sd → sdupdate"这一串仍待有卡时验证（`roadmap.md` 待上板清单）。
+- 蜂鸣器音量软件不可调：只能改硬件（R25 基极电阻/串限流）或把 `BSL_BUZZER_ON_MS` 调短。
+- EEPROM 缺失时退化：只认 A 槽、不回滚、floor 视作未启用，日志会打 `meta: none`。
+- 参考工程把 PH10/11/12 复用成 TIM5_CH1/2/3 做调光；本 bootloader 只做亮/灭，不接 PWM。
+
+## 11. v1.10 验收轮发现并修掉的三个链路缺陷（2026-12-20）
+
+这三个都属于"流程走完、日志报成功、实际没生效"的静默失败，验收前从未暴露。
+
+| 编号 | 缺陷 | 后果 | 修法 |
+| --- | --- | --- | --- |
+| D-1 | `fml_ota.c` 是全仓唯一没调 `bsl_flash_unlock()` 的擦写路径 | `FLASH_CR` 写不进 LOCK 状态，擦除/编程被硬件丢弃，`flash_wait_done()` 也不报错；串口/USB 升级"擦除完成"后槽内容一字未变 | `fml_ota_receive()` 拆成解锁包装 + `ota_receive_body()`，出口统一上锁 |
+| D-2 | `link_flush()` 的 UART 分支写成自调用（应为 `bsl_uart_rx_flush()`） | 进升级即可能死循环，收不到第一包 | 改调 `bsl_uart_rx_flush()` |
+| D-3 | 头部 ACK 后多发一个 `'C'`；`recv_block()` 超时早退留残字节 | 上位机把 `'C'` 当"重发本块"，块号错位，块 2 起永久 NAK，最后 `short image: got 1024 of 24996` | 头部只回 ACK；每条失败路径先 flush；`ota-send.ps1` 块 0 后无 `'C'` 时按 ACK 直接发数据 |
+
+修完的实测（COM6，`update-b.bin` 24996 B）：`[ota] done: v1 payload=24868 crc=0x74793775 sig=ok`
+→ `upgrade ok, rebooting` → `meta: slot=B` → 从 B 槽正常起 runtime。
+随后擦空 B 槽复位，`slot B: invalid` → `boot slot A attempt 1/3` → 跑 A，`attempt counter cleared`，
+回滚链同样成立。完整台账见 `reqs/acceptance-ledger.md`。
+
+## 12. apl 层内部结构（v1.10 重构）
+
+原来 `apl/boot_main.c` 一个文件 726 行，同时管启动顺序、灯语、四条升级通道、
+恢复命令行和故障蜂鸣。现在按"改哪类事动哪个文件"拆开，`boot_main.c` 只剩
+启动顺序与选槽策略：
+
+| 文件 | 职责 | 不该做的事 |
+| --- | --- | --- |
+| `apl/boot_main.c` | 自检 → 触发窗口 → 选槽 → 落 btry → 跳转 | 不写灯语颜色、不收包 |
+| `apl/boot_ind.c` | 灯语：蓝 1 Hz / 蓝常亮 / 绿闪 / 红常亮 | 不判断业务状态 |
+| `apl/boot_log.c` | 槽摘要、panic 现场、升级进度格式 | 不决定控制流 |
+| `apl/boot_update.c` | 四条通道的驻留段、失败回退、自动选槽 | 不定义颜色与日志格式 |
+| `apl/boot_recovery.c` | 恢复环、CLI 动作派发、故障蜂鸣与 IWDG | 不实现具体通道 |
+| `apl/boot_cli.c` | 逐字符解析，只回报 `BOOT_CLI_ACT_*` | 不直接操作硬件 |
+| `apl/boot_version.h` | 版本号唯一出处 | — |
+
+跳转前的板级收尾也从 `boot_main` 的静态函数搬成 `bsl_board_release_all()`
+（闭嘴、停 USB、关 SDIO 与 PLL48）——它本来就是 bsl 层的事，四条通道都会用。
+
+拆分前后行为等价：`text 27452 / boot.bin 27468`（拆分前 27512 / 27528），
+`-Wall -Wextra` 0 告警。上板回归：启动链、`R` 恢复 shell、`faulttest` 到 IWDG 复位、
+串口 YMODEM 升级到 B 槽并跳转，逐项与拆分前日志一致。

@@ -2,6 +2,7 @@
  * @file    bsl_flash.c
  */
 #include "bsl_flash.h"
+#include "bsl_pvd.h"
 #include "stm32f4_regs.h"
 
 #define FLASH_WAIT_LOOPS 2000000UL
@@ -38,6 +39,10 @@ int bsl_flash_erase_sector(uint32_t snb)
 {
     int rc;
 
+    /* 掉电闸门：擦一个 128 KB 扇区要 1-2 s，中途掉电就留半个槽 */
+    if (bsl_pvd_ok() == 0) {
+        return -3;
+    }
     if (flash_wait_done() != 0) {
         return -1;
     }
@@ -71,6 +76,9 @@ int bsl_flash_write(uint32_t addr, const uint8_t *src, uint32_t len)
 {
     int rc = 0;
 
+    if (bsl_pvd_ok() == 0) {
+        return -3;
+    }
     if (flash_wait_done() != 0) {
         return -1;
     }
@@ -79,6 +87,12 @@ int bsl_flash_write(uint32_t addr, const uint8_t *src, uint32_t len)
     FLASH_CR |= FLASH_CR_PG;
 
     for (uint32_t i = 0U; i < len; i++) {
+        /* 每 256 字节复查一次电压：编程耗时随容量线性增长，
+         * 只在入口检查挡不住"传输到一半电源掉了" */
+        if (((i & 0xFFU) == 0U) && (bsl_pvd_ok() == 0)) {
+            rc = -3;
+            break;
+        }
         *(volatile uint8_t *)(addr + i) = src[i];
         if (flash_wait_done() != 0) {
             rc = -2;
@@ -97,3 +111,26 @@ void bsl_flash_read(uint32_t addr, uint8_t *dst, uint32_t len)
         dst[i] = src[i];
     }
 }
+
+int bsl_flash_wrp_run_area(void)
+{
+    /* v1.9：运行区 = S0-S3（64 KB）。把 nWRP 字段右移到 bit0 再判，
+     * 不能先 &= 掩码再和 0xF 比——那样比的是 OPTCR 的 bit4..7，恒为 0。 */
+    const uint32_t nwrp = (FLASH_OPTCR >> FLASH_OPTCR_NWRP_S0_S3_POS) & 0xFUL;
+    return (nwrp == 0U) ? 1 : 0;
+}
+
+int bsl_flash_wrp_stage_area(void)
+{
+    /* v1.9：暂存区 = S4，即 nWRP[4] */
+    const uint32_t nwrp = (FLASH_OPTCR >> FLASH_OPTCR_NWRP_S0_S3_POS) & 0x1FUL;
+    return ((nwrp & 0x10UL) == 0U) ? 1 : 0;
+}
+
+int bsl_flash_wrp_s0_s3(void)
+{
+    /* boot 区（S0-S4）全保护：nWRP[4:0] 全 0。位为 0 = 该扇区写保护。 */
+    const uint32_t nwrp = (FLASH_OPTCR >> FLASH_OPTCR_NWRP_S0_S3_POS) & 0x1FUL;
+    return (nwrp == 0U) ? 1 : 0;
+}
+

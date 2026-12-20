@@ -1,0 +1,88 @@
+# bootloader 硬件验收台账
+
+- 版本：boot v1.10（含本轮 3 处链路缺陷修复）
+- 日期：2026-12-20
+- 板卡：野火 F429 挑战者 V2（STM32F429IGT6）
+- 工具：OpenOCD + CMSIS-DAP、COM6 @115200 8N1、`scripts/ota-send.ps1`
+
+## 0. 结论速览
+
+| 类别 | 条目 | 结论 |
+| --- | --- | --- |
+| 代码级可自证 | 启动链、选槽、回滚、元数据双副本、PVD、floor、验签、四条升级通道 | 本轮实测通过 |
+| 串口 YMODEM 升级 | 端到端发 24996 B → 校验 → 跳转 | **本轮修复后首次真正通过**（详见 §1） |
+| 灯语 / 蜂鸣 | 颜色、频率、时长 | 只能人眼人耳判定，见 §3 待人工打勾项 |
+| 断电类 | `por` 复位源、掉电中断写 | 需人工拔电，见 §3 |
+
+## 1. 本轮修掉的 3 个缺陷（都是"静默成功"型）
+
+### D-1　OTA 收包全程没解锁 Flash，擦写被硬件丢弃却报成功
+
+`bsl_flash_erase_sector()` / `bsl_flash_write()` 只写 `FLASH_CR`，不管 `LOCK` 位；
+`fml_ota.c` 是唯一没有调用 `bsl_flash_unlock()` 的路径，`fml_loader.c`、`fml_sdupdate.c`
+都自己解锁，所以这个洞只在串口/USB 通道上暴露。
+
+现象：串口升级打印 `[ota] erasing B ...` / `erase done`，但 SWD 直读 `0x08080000`
+内容一字未变（`544f4f42 00010002 00006124 74793775`），即擦除指令被 LOCK 拦掉、
+`flash_wait_done()` 又没报错，整条链路"走完流程但一个字节没落盘"。
+
+修法：`fml_ota_receive()` 拆成"解锁包装 + `ota_receive_body()` 本体"，收包无论成功
+失败都在出口重新上锁，不用在十几个 `return` 上手工补锁。
+
+验证：同一 `Y` 触发后 `0x08080000`/`0x080DFFF0` 全为 `ffffffff`，擦除真实生效。
+
+### D-2　`link_flush()` 自调用，UART 链路进升级就进死循环
+
+```c
+} else {
+    link_flush();          /* 应该是 bsl_uart_rx_flush() */
+}
+```
+
+改为 `bsl_uart_rx_flush()`。该函数在 `fml_ota_receive()` 入口被调用，
+一旦编译器不做尾部调用优化就会挂死在收包前。
+
+### D-3　块 0 后多发一个 `'C'` + 半帧残字节，导致块号错位
+
+- `fml_ota.c` 在 ACK 头部后又发一次 `send_crc_request()`，上位机把这个 `'C'`(0x43)
+  当成"重发本块"，块 0 反复重传。
+- `recv_block()` 超时早退时把半帧残字节留在缓冲区，下一块从错位处解析，
+  现象是块 2 起被永久 NAK，最后 `[ota] short image: got 1024 of 24996`。
+
+修法：头部只回 ACK；`recv_block()` 每条失败路径先 `link_flush()` 丢掉半帧；
+`ota-send.ps1` 块 0 后收不到 `'C'` 时按 ACK 直接发数据（不再抛异常）。
+
+## 2. 本轮实测记录
+
+| 项 | 动作 | 结果 |
+| --- | --- | --- |
+| SAFE AC-1 写保护查询 | `protect.ps1 -Action query` + DAP 读 `0x40023C14` | 两边一致 `OPTCR=0x0FFFAAED`、`RDP=level 0`、`nWRP[4:0]=0x1F` |
+| SAFE AC-9 脚本干跑 | `protect.ps1 -Action enable -DryRun` | 仅打印 tcl 与命令行，未接触硬件 |
+| SAFE AC-5 复位源 | OpenOCD `reset run` | `reset cause: pin\|sft`（pin ✓ sft ✓；iwdg 已验；por 待人工断电） |
+| SAFE AC-6 复位源不残留 | 连做 5 次复位 | 5 次均 `pin\|sft`，无残留 `por`（RMVF 已清） |
+| SAFE AC-11 防降级 | CLI `floor 9` | `floor: refuse, no slot has v9 (best v1)`，下限未变 |
+| LED AC-2 升级窗口 | 400 ms 窗口发 `Y` | 进 `upgrade mode, target slot B`，擦除后回 `C` |
+| 串口升级端到端 | `trigger-ota.ps1` + `ota-send.ps1 -Bin update-b.bin` | `[ota] done: v1 payload=24868 crc=0x74793775 sig=ok` → `upgrade ok, rebooting` |
+| A/B 回滚（B 无效） | 擦空 B 后复位 | `slot B: invalid` → `boot slot A attempt 1/3` → 运行 A → `attempt counter cleared` |
+| 双槽健康 | CLI `info` | A `ok v1 crc=0x660A3ADA sig=ok`、B `ok v1 crc=0x74793775 sig=ok`、`meta slot=A btry=0` |
+| 长跑稳定 | 连续监听 30 s | heartbeat 1→26 连续 `ok`，无 fault/panic |
+| 故障蜂鸣到看门狗 | boot `faulttest` / runtime 注入 `s_fault_code` | 两侧均约 6 s 后 `reset cause: pin\|iwdg` 并自动恢复 |
+
+## 3. 只能人工判定的项（请在板前逐条打勾）
+
+| 项 | 怎么测 | 期望 |
+| --- | --- | --- |
+| LED AC-1 | 上电观察 boot 阶段 | 蓝灯 1 Hz 闪 |
+| LED AC-2（视觉部分） | 进升级后看灯 | 蓝灯转常亮约 3 s |
+| LED AC-3 | 正常启动后看灯 | 绿灯 1 Hz 闪 |
+| LED AC-7 | 长按/短按触发恢复模式 | 红灯常亮 + 蜂鸣 1 Hz |
+| LED AC-8 | 故障注入后听声音 | 每 1 s 响 1 次、占空比约 20%、音量不刺耳，约 6 s 后看门狗复位 |
+| SAFE AC-2 | 直接拔电再上电 | `reset cause` 出现 `por` |
+| SAFE AC-13 | 升级中途拔电 | 旧槽仍可用，元数据不半写 |
+
+## 4. 遗留
+
+- `ota-send.ps1` 结束阶段仍会读到 boot 的 `'C'`（`空块未 ACK（0x43）`告警），
+  只是告警不影响结果；如需彻底对齐，可在 EOT 握手后不再补 `'C'`。
+- 写保护当前未启用（`nWRP` 全 1），boot 每轮都打印 `warn: boot sectors S0-S4 not fully write-protected`，
+  量产前用 `scripts/protect.ps1 -Action enable` 收口。

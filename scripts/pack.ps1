@@ -1,12 +1,21 @@
-# 把应用 .bin 打包成 bootloader 可识别的升级包（128 字节头 + payload）
+﻿# 把 .bin 打包成 bootloader 可识别的升级包（128 B 头 + payload + HMAC-SHA256 签名）
 #
-#   .\scripts\pack.ps1 -Bin ..\runtime\build\runtime.bin
-#   .\scripts\pack.ps1 -Bin ..\runtime\build\runtime.bin -Out .\build\update.bin -Ver 2
+#   .\scripts\pack.ps1                        # 默认：A 槽 app，取 runtime.bin
+#   .\scripts\pack.ps1 -Slot b                # 默认：B 槽 app，取 runtime-b.bin
+#   .\scripts\pack.ps1 -Target boot -Ver 5    # 打 boot 整包：取 boot\build\boot.bin
+#   .\scripts\pack.ps1 -Bin <app.bin> -Slot b -Out .\build\update.bin -Ver 2
 #
-# 输出默认写到 .\build\update.bin；烧到 staging 区用 .\scripts\flash.ps1 -Mode update
+# -Slot 决定默认输入/输出与烧录提示：A 槽镜像必须用链接在 0x08020000 的 bin，
+# B 槽必须用链接在 0x08080000 的 bin。两个槽的镜像**不能互烧**——
+# 向量表、字面池里全是绝对地址，烧错槽一定跑飞。脚本会读 bin 的复位向量做兜底校验。
+#
+# 签名密钥不在本脚本里：mkupdate.py 直接从 boot\fml\fml_sign_key.h 取，
+# 所以"固件密钥"和"打包密钥"永远是同一份，不会出现验签全灭。
 param(
-    [Parameter(Mandatory = $true)][string]$Bin,
+    [string]$Bin,
     [string]$Out,
+    [ValidateSet('a', 'b')][string]$Slot = 'a',
+    [ValidateSet('app', 'boot')][string]$Target = 'app',
     [int]$Ver = 1,
     [int]$BuildId = 0
 )
@@ -18,16 +27,66 @@ $Python   = (Get-Command python -ErrorAction SilentlyContinue).Source
 if (-not $Python) { $Python = 'D:\ExPrograms\DevelopTool\Python314\python.exe' }
 if (-not (Test-Path $Python)) { throw '找不到 python，请确认已安装或修改本脚本里的 $Python' }
 
+# 槽基址 / 大小（与 boot/fml/fml_image.h 保持一致）
+$SlotInfo = @{
+    a = @{ Base = 0x08020000; Size = 0x60000; Bin = 'runtime.bin';   Out = 'update.bin' }
+    b = @{ Base = 0x08080000; Size = 0x80000; Bin = 'runtime-b.bin'; Out = 'update-b.bin' }
+}
+$Info = $SlotInfo[$Slot]
+
+if ($Target -eq 'boot') {
+    if (-not $Bin) {
+        $Bin = Join-Path $BootRoot 'build\boot.bin'
+        if (-not (Test-Path $Bin)) { throw "默认输入不存在：$Bin（先跑 .\scripts\build.ps1）" }
+    }
+    $Info = @{ Base = 0x08000000; Size = 0x10000; Bin = 'boot.bin'; Out = 'boot_update.bin' }
+}
+
+if (-not $Bin) {
+    $Bin = Join-Path $BootRoot "..\runtime\out\userdebug\objects\target\bin\$($Info.Bin)"
+    if (-not (Test-Path $Bin)) {
+        throw "默认输入不存在：$Bin（先跑 runtime\scripts\build.ps1 -Slot $Slot，或用 -Bin 指定）"
+    }
+}
 $Bin = (Resolve-Path $Bin).Path
+
+# 复位向量必须落在目标区内，拦下“A 槽 bin 打进 B 槽 / app 打进 boot 区”
+$fs = [System.IO.File]::OpenRead($Bin)
+try {
+    $head = New-Object byte[] 8
+    [void]$fs.Read($head, 0, 8)
+} finally { $fs.Dispose() }
+$sp    = [BitConverter]::ToUInt32($head, 0)
+$reset = [BitConverter]::ToUInt32($head, 4)
+if ($Target -eq 'boot') {
+    $lo = 0x08000000
+    $hi = 0x08010000            # boot 运行区 S0-S3（64 KB）
+    $what = 'boot 运行区'
+} else {
+    $lo = $Info.Base + 0x80
+    $hi = $Info.Base + $Info.Size
+    $what = "槽 $Slot"
+}
+if ($reset -lt $lo -or $reset -ge $hi) {
+    throw ("复位向量 0x{0:X8} 不在{1}（0x{2:X8}–0x{3:X8}）内，疑似打错目标的镜像" -f $reset, $what, $lo, $hi)
+}
+Write-Host ("[pack] {0}: reset=0x{1:X8} sp=0x{2:X8} 校验通过" -f $what, $reset, $sp) -ForegroundColor DarkGray
+
 if (-not $Out) {
     New-Item -ItemType Directory -Force -Path (Join-Path $BootRoot 'build') | Out-Null
-    $Out = Join-Path $BootRoot 'build\update.bin'
+    $Out = Join-Path $BootRoot "build\$($Info.Out)"
 }
 if (-not $BuildId) { $BuildId = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
 
-& $Python $Tool $Bin -o $Out --ver $Ver --build-id $BuildId
+& $Python $Tool $Bin -o $Out --ver $Ver --build-id $BuildId --kind $Target
 if ($LASTEXITCODE -ne 0) { throw '打包失败' }
 
-Write-Host "[pack] 校验:" -ForegroundColor Cyan
+Write-Host "[pack] 校验（含验签）:" -ForegroundColor Cyan
 & $Python $Tool $Out --dump
-Write-Host "[pack] 烧到 staging 区: .\scripts\flash.ps1 -Mode update" -ForegroundColor Green
+if ($LASTEXITCODE -ne 0) { throw '打包结果自检失败' }
+
+if ($Target -eq 'boot') {
+    Write-Host "[pack] 输出 $Out ；串口升级: .\scripts\ota-send.ps1 -Port COMx -Target boot" -ForegroundColor Green
+} else {
+    Write-Host "[pack] 输出 $Out ；写入槽 $Slot : .\scripts\flash.ps1 -Mode $Slot" -ForegroundColor Green
+}

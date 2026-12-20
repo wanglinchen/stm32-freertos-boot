@@ -16,6 +16,9 @@
   .word _edata
   .word _sbss
   .word _ebss
+  .word _siramfunc
+  .word _sramfunc
+  .word _eramfunc
 
   .section .text.Reset_Handler
   .weak Reset_Handler
@@ -43,6 +46,19 @@ FillZerobss:
 LoopFillZerobss:
   cmp r2, r4
   bcc FillZerobss
+
+  /* 拷贝 .ramfunc（boot 自更新用的 RAM 常驻代码：
+   * 擦 S0 时必须从 RAM 取指，所以这段代码 LMA 在 Flash、VMA 在 RAM） */
+  ldr r0, =_sramfunc
+  ldr r1, =_eramfunc
+  ldr r2, =_siramfunc
+  b   LoopCopyRamFunc
+CopyRamFunc:
+  ldr r3, [r2], #4
+  str r3, [r0], #4
+LoopCopyRamFunc:
+  cmp r0, r1
+  bcc CopyRamFunc
 
   bl  main
 LoopForever:

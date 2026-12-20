@@ -1,9 +1,24 @@
 /**
  * @file    fml_image.h
- * @brief   镜像（header + payload）格式与分区地址。
+ * @brief   镜像（header + payload）格式与 A/B 双槽分区地址。
  *
  * 一个镜像 = 128 字节头 + payload。payload 以向量表开头，
  * 所以 payload 起始地址天然 128 字节对齐，可直接写进 SCB->VTOR。
+ *
+ * A/B 双槽（REQ-OTA-001 R-AB-1，v1.9 扩到 64 KB 运行区）：
+ *   Boot 运行区 S0-S3  0x08000000  64 KB
+ *   Boot 暂存区 S4     0x08010000  64 KB  （boot 自身 OTA 用）
+ *   Slot A      S5-S7  0x08020000 384 KB  payload 0x08020080
+ *   Slot B      S8-S11 0x08080000 512 KB  payload 0x08080080
+ * 两槽非对称是照搬参考工程——S4 只有 64 KB，S8 起才是 128 KB 扇区，
+ * 所以 A 槽天然比 B 槽小。单槽时代的 staging（S11）已被 Slot B 占用，不再存在。
+ *
+ * boot 区拆成"运行区 + 暂存区"（REQ-BOOT-014）：
+ *   暂存区不能和运行区同扇区，否则搬运时"边擦边跑"会把自己擦掉。
+ *   v1.9 起运行区从 2 个 16 KB 扇区（S0-S1，32 KB）扩到 4 个（S0-S3，64 KB），
+ *   暂存区随之落到 S4（64 KB，F4 上最小的"独立可擦单元"里最大的那一档）。
+ *   代价是 A 槽从 448 KB 缩到 384 KB（S4 让给了暂存区）——当前 app 约 24 KB，
+ *   384 KB 仍有 15 倍余量；B 槽 512 KB 不变。
  */
 #ifndef FML_IMAGE_H
 #define FML_IMAGE_H
@@ -12,46 +27,99 @@
 
 /* ------------------------------------------------------------- 分区地址 */
 #ifndef FML_BOOT_BASE
-#define FML_BOOT_BASE       0x08000000UL   /* 扇区 0-3，64 KB */
+#define FML_BOOT_BASE       0x08000000UL   /* boot 运行区起点（扇区 0-1） */
 #endif
-#ifndef FML_APP_BASE
-#define FML_APP_BASE        0x08010000UL   /* 扇区 4-10，832 KB */
+#ifndef FML_BOOT_RUN_SIZE
+#define FML_BOOT_RUN_SIZE   0x00010000UL   /* 扇区 0-3，64 KB */
 #endif
-#ifndef FML_APP_SIZE
-#define FML_APP_SIZE        0x000D0000UL
+#ifndef FML_BOOT_STAGE_BASE
+#define FML_BOOT_STAGE_BASE 0x08010000UL   /* 扇区 4，64 KB：boot 新镜像暂存 */
 #endif
-#ifndef FML_STAGING_BASE
-#define FML_STAGING_BASE    0x080E0000UL   /* 扇区 11，128 KB，升级包暂存区 */
+#ifndef FML_BOOT_STAGE_SIZE
+#define FML_BOOT_STAGE_SIZE 0x00010000UL
 #endif
-#ifndef FML_STAGING_SIZE
-#define FML_STAGING_SIZE    0x00020000UL
+#define FML_BOOT_RUN_SECTOR_FIRST   0U
+#define FML_BOOT_RUN_SECTOR_LAST    3U
+#define FML_BOOT_STAGE_SECTOR_FIRST 4U
+#define FML_BOOT_STAGE_SECTOR_LAST  4U
+
+#ifndef FML_SLOT_A_BASE
+#define FML_SLOT_A_BASE     0x08020000UL   /* 扇区 5-7，384 KB */
+#endif
+#ifndef FML_SLOT_A_SIZE
+#define FML_SLOT_A_SIZE     0x00060000UL
 #endif
 
-#define FML_APP_SECTOR_FIRST  4U
-#define FML_APP_SECTOR_LAST   10U
-#define FML_STAGING_SECTOR    11U
+#ifndef FML_SLOT_B_BASE
+#define FML_SLOT_B_BASE     0x08080000UL   /* 扇区 8-11，512 KB */
+#endif
+#ifndef FML_SLOT_B_SIZE
+#define FML_SLOT_B_SIZE     0x00080000UL
+#endif
+
+/** 槽数量：0 = A，1 = B。 */
+#define FML_SLOT_COUNT      2U
+#define FML_SLOT_A          0U
+#define FML_SLOT_B          1U
+
+/** 每槽的扇区区间（含端点），擦除/写保护按这个来。 */
+#define FML_SLOT_A_SECTOR_FIRST  5U
+#define FML_SLOT_A_SECTOR_LAST   7U
+#define FML_SLOT_B_SECTOR_FIRST  8U
+#define FML_SLOT_B_SECTOR_LAST   11U
+
+/** 槽元信息表，boot 选槽/擦写/打包脚本共用一份数据。 */
+typedef struct {
+    uint32_t base;        /* 头部地址 = 槽起始 */
+    uint32_t size;        /* 槽总大小（含 128 B 头） */
+    uint8_t  first_sector;
+    uint8_t  last_sector;
+    const char *name;     /* "A" / "B" */
+} fml_slot_t;
+
+/** 取槽描述（slot 越界返回 NULL）。 */
+const fml_slot_t *fml_slot_get(uint8_t slot);
 
 /* --------------------------------------------------------------- 头部 */
 #define FML_IMG_MAGIC       0x544F4F42UL   /* 'B''O''O''T'（小端） */
-#define FML_IMG_HDR_VER     1U
+#define FML_IMG_HDR_VER     2U             /* v2 = 增加签名段（v1 包一律拒绝） */
 #define FML_IMG_HDR_SIZE    0x80U          /* 128 字节，保证 payload 128 字节对齐 */
 
+#define FML_SIG_ALG_NONE        0U         /* 未签名 */
+#define FML_SIG_ALG_HMAC_SHA256 1U         /* HMAC-SHA256，32 B */
+#define FML_SIG_MAX_LEN         32U
+
+/** 签名是否强制：1 = 未签名镜像直接拒绝（默认，REQ-BOOT-013）。 */
+#ifndef FML_SIGN_REQUIRE
+#define FML_SIGN_REQUIRE    1
+#endif
+
+/**
+ * 头部字节布局（小端，共 128 B）。签名覆盖范围 = "sig[32] 清零后的 128 B 头 + payload"，
+ * 即 crc32/img_ver/build_id 也被签名保护，改任何一个字段都会验签失败。
+ */
 typedef struct {
-    uint32_t magic;
-    uint16_t hdr_ver;
-    uint16_t img_ver;
-    uint32_t size;        /* payload 字节数 */
-    uint32_t crc32;       /* payload 的 CRC32（zlib 算法） */
-    uint32_t entry_off;   /* 入口相对 payload 起点的偏移，正常为 0 */
-    uint32_t build_id;    /* 构建序号 / 时间戳，仅作追溯 */
-    uint32_t reserved[26];
+    uint32_t magic;        /* @0   */
+    uint16_t hdr_ver;      /* @4   */
+    uint16_t img_ver;      /* @6   */
+    uint32_t size;         /* @8   payload 字节数 */
+    uint32_t crc32;        /* @12  payload 的 CRC32（zlib 算法） */
+    uint32_t entry_off;    /* @16  入口相对 payload 起点的偏移，正常为 0 */
+    uint32_t build_id;     /* @20  构建序号 / 时间戳，仅作追溯 */
+    uint32_t sig_alg;      /* @24  0 = 未签名，1 = HMAC-SHA256 */
+    uint32_t sig_len;      /* @28  签名实际长度 */
+    uint8_t  sig[FML_SIG_MAX_LEN];   /* @32  */
+    uint32_t reserved[16]; /* @64  留白，保持 128 B */
 } fml_image_hdr_t;
+
+_Static_assert(sizeof(fml_image_hdr_t) == FML_IMG_HDR_SIZE, "镜像头必须是 128 字节");
 
 typedef struct {
     uint16_t img_ver;
     uint32_t size;
     uint32_t crc32;
     uint32_t build_id;
+    uint32_t signed_ok;    /* 1 = 验签通过 */
 } fml_image_info_t;
 
 /* ------------------------------------------------------------ 向量表检查 */
@@ -63,14 +131,32 @@ typedef struct {
 /** CRC32（与 zlib.crc32 一致）。 */
 uint32_t fml_image_crc32(const uint8_t *data, uint32_t len);
 
+/** 流式 CRC32：分块算大镜像时用（begin -> feed... -> end）。 */
+uint32_t fml_image_crc32_begin(void);
+uint32_t fml_image_crc32_feed(uint32_t crc, const uint8_t *data, uint32_t len);
+uint32_t fml_image_crc32_end(uint32_t crc);
+
 /**
- * @brief 校验 base 处是否是一个可用镜像。
+ * @brief 校验 base 处是否是一个可用镜像（Reset 必须落在本镜像 payload 内）。
  * @param base        头部地址
  * @param region_size 该区域总大小（用于越界判断）
  * @param info        可为 NULL
- * @return 0 有效；负值为具体原因
+ * @return 0 有效；负值为具体原因（见 fml_image_strerror）
  */
 int fml_image_check(uint32_t base, uint32_t region_size, fml_image_info_t *info);
+
+/**
+ * @brief 同上，但显式给出 Reset 向量允许的范围。
+ *
+ * boot 自身镜像的 Reset 必须指向**运行区**（0x08000000..0x08010000），
+ * 而不是它当前被暂存的地址——镜像搬到运行区后才执行，两处地址天生不一致。
+ * 用 fml_image_check 校验暂存区里的 boot 包会稳定报 -6。
+ */
+int fml_image_check_vec(uint32_t base, uint32_t region_size, fml_image_info_t *info,
+                        uint32_t vec_lo, uint32_t vec_hi);
+
+/** 校验失败原因的短说明（日志/CLI 共用）。 */
+const char *fml_image_strerror(int rc);
 
 /** 取 payload 起始地址。 */
 uint32_t fml_image_payload(uint32_t base);

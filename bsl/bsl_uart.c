@@ -3,6 +3,7 @@
  */
 #include "bsl_uart.h"
 #include "bsl_board.h"
+#include "bsl_time.h"
 
 static inline void gpio_config_af(gpio_regs_t *port, uint8_t pin, uint8_t af)
 {
@@ -17,7 +18,14 @@ static inline void gpio_config_af(gpio_regs_t *port, uint8_t pin, uint8_t af)
 
 void bsl_uart_init(void)
 {
+#if BSL_LOG_UART == 3
+    /* USART3 挂在 APB1，另外要单独开 GPIOC（bsl_board 已经把 A-I 都开了，
+     * 这里再补一次是防止将来有人裁剪 clock_init 时把 C 口删掉） */
+    RCC_APB1ENR |= RCC_APB1ENR_USART3EN;
+    RCC_AHB1ENR |= RCC_AHB1ENR_GPIOCEN;
+#else
     RCC_APB2ENR |= RCC_APB2ENR_USART1EN;
+#endif
 
     gpio_config_af(BSL_LOG_GPIO, BSL_LOG_TX_PIN, BSL_LOG_AF);
     gpio_config_af(BSL_LOG_GPIO, BSL_LOG_RX_PIN, BSL_LOG_AF);
@@ -69,3 +77,32 @@ void bsl_uart_puthex(uint32_t v)
         bsl_uart_putc(k_hex[(v >> (uint32_t)shift) & 0xFU]);
     }
 }
+
+int bsl_uart_getc(uint32_t timeout_ms)
+{
+    const uint32_t start = bsl_time_ms();
+
+    for (;;) {
+        const uint32_t sr = BSL_LOG_USART->SR;
+
+        if ((sr & USART_SR_RXNE) != 0U) {
+            return (int)(BSL_LOG_USART->DR & 0xFFU);
+        }
+        /* 错误标志必须读 SR 再读 DR 才会清；不清的话下一块一定错位 */
+        if ((sr & (USART_SR_ORE | USART_SR_FE | USART_SR_NF | USART_SR_PE)) != 0U) {
+            (void)BSL_LOG_USART->DR;
+            continue;
+        }
+        if ((uint32_t)(bsl_time_ms() - start) >= timeout_ms) {
+            return -1;
+        }
+    }
+}
+
+void bsl_uart_rx_flush(void)
+{
+    while ((BSL_LOG_USART->SR & USART_SR_RXNE) != 0U) {
+        (void)BSL_LOG_USART->DR;
+    }
+}
+

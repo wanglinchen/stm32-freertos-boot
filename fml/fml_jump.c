@@ -21,6 +21,11 @@ void fml_jump_to_image(uint32_t hdr_base)
     SYST_RVR = 0U;
     SYST_CVR = 0U;
 
+    /* 注意：这里**故意不碰 IWDG**。
+     * IWDG 一旦由软件启动就无法关闭（只能靠复位），如果 boot 打开它，跳转后
+     * app 必须在几百毫秒内接手喂狗，否则复位循环、看起来像"新镜像坏了"。
+     * 约定见 REQ-SAFE-001：IWDG 归 app 所有，由 app 初始化完成后自行启动。 */
+
     /* 清掉所有外设中断的使能与挂起位 */
     for (uint32_t i = 0U; i < 8U; i++) {
         REG32(NVIC_ICER_BASE + i * 4U) = 0xFFFFFFFFUL;
