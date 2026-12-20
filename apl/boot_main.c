@@ -274,12 +274,13 @@ int main(void)
     report_protection();
     boot_log_panic();
 
-    /* 1.2d) 报到：清 boot 槽记录的 btry（REQ-BOOT-015）。
-     * 跳板每次跳转前把 btry 加一；能执行到这里就说明本副本起得来，把计数清掉。
+    /* 1.2d) 报到（REQ-BOOT-015）：**不在这里**清 boot 槽记录的 btry。
+     * 跳板每次跳转前把 btry 加一；清零点必须在"这份副本真的跑完"的地方——
+     * 跳转 runtime 前（第 6 步）与进恢复模式时（boot_recovery_enter 内）。
+     * v1.11 版本在 main 第一屏就清，导致"副本进得来但跑不完"（初始化到一半挂、
+     * 选槽/写元数据时挂）永远累积不了计数，跳板也就换不掉坏副本；v1.13 修正。
      * v1.11 的"暂存区 -> RAM 拷贝器 -> 擦运行区"已删除：boot 升级改由跳板选副本，
-     * boot 自己不再擦写任何正在执行的扇区。必须在任何 Flash 校验之前做——
-     * 它只写 EEPROM，不依赖镜像是否有效。 */
-    (void)fml_bootslot_clear_btry();
+     * boot 自己不再擦写任何正在执行的扇区。 */
 
     /* 1.3~1.4) 触发窗口：Y/B/R 与 KEY1 */
     input_window();
@@ -333,9 +334,13 @@ int main(void)
     bsl_uart_puts(fml_slot_get(target)->name);
     bsl_uart_puts("\r\n");
 
-    /* 走到这里说明两槽里至少有一个能用、不是"进不去"的状态：
-     * 把恢复模式重试计数清掉，避免把隔了很久的几次故障累加成"放弃自动重试"。 */
+    /* 走到这里说明这份 boot 副本跑完了：选槽有结论、元数据已落盘。
+     * 两个计数都在这里清——
+     *   fml_recov_clear：恢复模式重试计数，避免把隔了很久的几次故障累加成"放弃"；
+     *   fml_bootslot_clear_btry：跳板记的副本重试计数（v1.13 从 main 第一屏挪来），
+     *     只有真正跑到跳转点才算这一份副本健康，跑不完就留给跳板去换副本。 */
     (void)fml_recov_clear();
+    (void)fml_bootslot_clear_btry();
 
     boot_ind_green(FML_GREEN_SHOW_MS);
 

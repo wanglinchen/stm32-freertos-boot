@@ -1,7 +1,7 @@
 # bootloader 硬件验收台账
 
-- 版本：boot v1.12（跳板 + 双副本、恢复模式重试上限，镜像 v22）+ runtime v12（健康确认窗口 + IWDG 基准修正）
-- 日期：2026-12-21（复核轮；§2.2 为 2026-12-20）
+- 版本：boot v1.13（跳板 + 双副本、恢复模式重试上限、副本健康窗口，镜像 v23）+ runtime v12（健康确认窗口 + IWDG 基准修正）
+- 日期：2026-12-21（复核轮 + 副本健康窗口；§2.2 为 2026-12-20）
 - 板卡：野火 F429 挑战者 V2（STM32F429IGT6）
 - 工具：OpenOCD + CMSIS-DAP、COM6 @115200 8N1、`scripts/ota-send.ps1`
 
@@ -138,6 +138,20 @@
 `_Static_assert` 钉住"能被 2 ms 整除"和"≤4096 tick"，避免以后再踩 12 位上限。
 同轮还修掉两处构建/清理问题：`project/Makefile` 的 `SRCS` 漏了 `fml/fml_bootslot.c`
 （用 make 构建会 `undefined reference`）、删掉已无人引用也不参与编译的 `fml/fml_loader.c/h`。
+
+### 2.4 boot 副本健康窗口（2026-12-21，boot v1.13 / 镜像 v23）
+
+原实现把 `fml_bootslot_clear_btry()` 放在 `main()` 第一屏，等于只要副本能进 main 就清计数，
+"进得来但跑不完"的副本永远换不掉。v1.13 把清零点挪到两个决策点：跳转 runtime 前、
+`boot_recovery_enter()` 内。验证用硬件断点制造"跑不完"：
+
+| 用例 | 操作 | 实测 |
+| --- | --- | --- |
+| 正常路径清 | 复位一次 | 跳转前清；下次复位跳板读 `rec slot=A btry=0 seq=135` |
+| 跑不完会累积 | OpenOCD 在 `fml_meta_commit`（A 副本 `0x0800763C`）下硬件断点，`reset halt` + `bp` + `resume` 连拦 3 次 | 第 4 次复位 `rec slot=A btry=3 seq=140` → `pick B reason=2 btry->1 seq->141` → `jump 0x08015571`，banner 由副本 B 打 `v1.13`。v1.12 下同一手法 btry 恒为 0 |
+| 换过去能稳住 | 再复位 | `rec slot=B btry=0 seq=142` → `pick B reason=1` → boot B 跳 runtime → `health check armed` → 心跳 1…2 |
+| 不误触 app 回滚 | 同上（断点选在 meta 提交之前） | 三次拦截期间 app 元数据 btry 恒为 0，槽位与回滚状态未变 |
+| 恢复模式仍清 | 代码路径 | `boot_recovery_enter()` 开头清 btry：能进恢复模式说明校验流程跑完了，不该被跳板当坏副本换走（否则两槽皆坏的救砖场景会在 6 次复位后被切走） |
 
 ## 3. 只能人工判定的项（请在板前逐条打勾）
 

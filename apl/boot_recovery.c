@@ -15,6 +15,12 @@
  *   停在 shell 等人处理；fault=2 不受限（它会立刻武装，本身就是测试手段）。
  *   计数在"跳转 runtime 前"清零，所以只有连续进不来才会累积。
  *
+ * boot 副本健康窗口（REQ-BOOT-015，v1.13）：跳板每次跳转前把 boot 槽记录的 btry
+ *   加一，"能跑到决策点"才算这一份副本跑完了。决策点有两处——跳转 runtime 前、
+ *   进恢复模式时（本函数），两处都清 btry。所以 boot 副本如果初始化到一半崩、
+ *   或在选槽/写元数据时挂，计数会留着，连跳 3 次跳板就换另一份副本；
+ *   与 runtime 的 10 s 健康窗口是同一套思路，只是判据换成"走到决策点"。
+ *
  * 蜂鸣器约定（REQ-SAFE-001 R-SAFE-8）：任何情况下都不得长鸣。
  */
 #include "boot_recovery.h"
@@ -28,6 +34,7 @@
 #include "bsl_time.h"
 #include "bsl_uart.h"
 #include "bsl_wdt.h"
+#include "fml_bootslot.h"
 #include "fml_image.h"
 #include "fml_recov.h"
 
@@ -69,6 +76,11 @@ static int dispatch_cli(int act)
 
 void boot_recovery_enter(int fault)
 {
+    /* 走到这里说明这份 boot 副本已经跑完初始化、做完选槽判断（或人按了 R）：
+     * 清掉跳板记的 btry，别让"救砖模式"被当成副本反复崩。
+     * 只写 EEPROM，失败不影响驻留。 */
+    (void)fml_bootslot_clear_btry();
+
     if (fault != 0) {
         boot_ind_fault();          /* 红 1 Hz + 同频蜂鸣 */
     } else {

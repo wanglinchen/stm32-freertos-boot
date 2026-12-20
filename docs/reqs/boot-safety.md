@@ -3,10 +3,10 @@
 | 项 | 内容 |
 | --- | --- |
 | 文档编号 | REQ-SAFE-001 |
-| 版本 | v1.5 |
+| 版本 | v1.6 |
 | 日期 | 2026-12-21 |
 | 适用对象 | `boot`（bootloader）、`runtime`（需遵守 IWDG 与复位标志约定） |
-| 状态 | R-SAFE-1～14 **已实现**（v1.1 补 PVD 闸门；v1.2 补防降级、签名、boot 自更新安全条款；v1.3 补"所有升级通道共用同一套闸门"；v1.4 补"自恢复有界 + 健康确认窗口"；v1.5 修正故障态 IWDG 计数基准，6 s 从"名义值"变成实测值）；读保护 RDP 不启用（见 Q1） |
+| 状态 | R-SAFE-1～14 **已实现**（v1.1 补 PVD 闸门；v1.2 补防降级、签名、boot 自更新安全条款；v1.3 补"所有升级通道共用同一套闸门"；v1.4 补"自恢复有界 + 健康确认窗口"；v1.5 修正故障态 IWDG 计数基准，6 s 从"名义值"变成实测值；v1.6 给 boot 副本补健康窗口——btry 只在跑到决策点才清）；读保护 RDP 不启用（见 Q1） |
 | 关联需求 | `REQ-OTA-001`（A/B 双槽与串口升级）、`REQ-LED-001`（灯语与蜂鸣）、`REQ-BOOT-012`（防降级）、`REQ-BOOT-013`（签名）、`REQ-BOOT-014`（boot 自更新） |
 
 ## 1. 背景
@@ -118,3 +118,4 @@ bootloader 是整块板子上**唯一必须永远可用**的那段代码，但�
 | v1.3 | 2026-12-19 | 新增 R-SAFE-13 与 AC-15：SD 卡通道落地后，明确"任何升级通道都不得绕过验签/floor/WRP/PVD"，`fml_sdupdate.c` 复用 `fml_image_check_vec` 而不是自带一套校验 |
 | v1.4 | 2026-12-20 | 新增 R-SAFE-14 与 AC-16～18：runtime 清 btry 改为"稳定跑满 10 s 才清"（`APP_HEALTH_BEATS`），修掉"能起来但站不住"的镜像绕过 A/B 回滚的缺口；boot 恢复模式加跨复位重试计数（`FML_RECOV_MAX`=5），超限后停止自动复位、蜂鸣静音只留红灯，跳转 runtime 前清零。三项均上板验证（boot v21 / runtime v11） |
 | v1.5 | 2026-12-21 | 复核轮修正故障态 IWDG 超时基准：`IWDG_PR` 是分频编码（旧代码按"1 kHz"写 `4`，实得 500 Hz），`IWDG_RLR` 只有 12 位（旧代码写 5999 被截断成 1903），两处叠加使"6 s"实际只有 3.7 s。boot 与 runtime 两份 `bsl_wdt_start_fault()` 统一改为 2 ms/tick（PR=4、RLR=2999）并加静态断言；上板实测 5.83 s（boot）/ 5.84 s（runtime）。R-SAFE-8 实现映射改为 `boot_recovery_enter()`（原写 `recovery_hold()`，函数不存在）|
+| v1.6 | 2026-12-21 | 给 boot 副本补健康窗口：`fml_bootslot_clear_btry()` 从 `main()` 第一屏挪到两个决策点（跳转 runtime 前、`boot_recovery_enter()` 内）。原实现只证明"副本能进 main"，初始化到一半崩或选槽/写元数据时挂的副本永远清不掉 btry，跳板也就换不掉它。上板（boot v23）：在 `fml_meta_commit` 下硬件断点连拦 3 次 → `rec slot=A btry=3` → `pick B reason=2` 换到副本 B；恢复模式路径仍清，不破坏"两槽皆坏量产线救砖" |

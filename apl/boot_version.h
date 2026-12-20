@@ -5,6 +5,6 @@
 #ifndef BOOT_VERSION_H
 #define BOOT_VERSION_H
 
-#define BOOT_VERSION_STR    "1.12"
+#define BOOT_VERSION_STR    "1.13"
 
 #endif /* BOOT_VERSION_H */

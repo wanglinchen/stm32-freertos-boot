@@ -180,9 +180,10 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
    目标坏则改投）→ `btry+1` 落盘 → 跳进去。两份都不可用则停机（蓝灯 4 Hz + USART1 打印原因）。
 2. `bsl_board_init()`：HSI 16 MHz、APB1/APB2 不分频；SysTick 1 ms；LED、蜂鸣器、EEPROM、串口 115200。
    蜂鸣器初始化时先把 PI11 钉成"不响"电平再配成输出，避免上电咔哒一声。
-3. 蓝灯 1 Hz 闪烁 + banner（`v1.12`）+ `reset cause` + `pvd: <mV> mV, ok|LOW` + boot 区写保护状态（只警告）。
-4. **`fml_bootslot_clear_btry()`：报到**（§8.6）。能执行到这一行就说明本副本起得来，把跳板攒的
-   回滚计数清掉。它只写 EEPROM，不依赖镜像是否有效，所以放在任何 Flash 校验之前。
+3. 蓝灯 1 Hz 闪烁 + banner（`v1.13`）+ `reset cause` + `pvd: <mV> mV, ok|LOW` + boot 区写保护状态（只警告）。
+4. **不清 btry**（v1.13 起，§8.6）：跳板攒的回滚计数留到"这份副本真的跑完"才清——跳转 runtime 前
+   （第 6 步）与进恢复模式时（`boot_recovery_enter()` 内）。v1.12 及更早在这一屏就清，导致
+   "副本进得来但跑不完"永远累积不了计数、跳板换不掉坏副本。
 5. 展示窗口 `FML_BOOT_BLINK_MS`（1000 ms）后，`FML_OTA_TRIGGER_MS`（400 ms）内：
    收到 `Y` 进 app 串口升级，收到 `B` 进 boot 自身升级（收包到**非活动副本** → 切记录 → 复位），
    收到 `R` 直接进恢复命令行（**v1.8**：否则两槽都健康时命令行根本没有入口，
@@ -665,8 +666,11 @@ v1.10 及以前的 floor 只在**启动选槽**时生效：降级包能一路传
 - SD 路径更聪明：`fml_sd_update_boot()` 先读包头，按 Reset 落在哪个副本决定写哪一份，
   卡上只放一个 `BOOT.BIN`；若包正好是当前运行的副本，返回 `FML_SD_ERR_ACTIVE` 并提示换另一份。
   串口/USB 现在与它同一套语义。
-- `btry`（回滚计数）：跳板每次跳转前 +1 并落盘，boot 初始化完成即 `fml_bootslot_clear_btry()` 清零；
-  连续 3 次没清掉 = 这份副本起不来，跳板换另一份。
+- `btry`（回滚计数）：跳板每次跳转前 +1 并落盘；**v1.13 起**只有跑到决策点才清——
+  跳转 runtime 前与进恢复模式（`boot_recovery_enter()`）时各调一次 `fml_bootslot_clear_btry()`。
+  连续 3 次没清掉 = 这份副本跑不完（初始化到一半挂、选槽或写元数据时挂），跳板换另一份。
+  判据与 runtime 的 10 s 健康窗口同一思路，只是把"跑够 10 s"换成"走到决策点"；
+  v1.12 及更早在 main 第一屏就清，等于只证明"副本能进 main"，跑不完的副本永远换不掉。
 
 | 情况（旧结构，已删除） | v1.12 对应行为 |
 | --- | --- |
@@ -1131,3 +1135,20 @@ push 一压就变成栈噪声，板子反复以 `runtime fault: code=0x200080a0`
 
 同轮另修两处与大版本无关的问题：`project/Makefile` 的 `SRCS` 漏 `fml/fml_bootslot.c`
 （走 make 会 `undefined reference to fml_bootslot_*`）、删除已无引用的 `fml/fml_loader.c/.h`。
+
+### 13.7 boot 副本健康窗口（2026-12-21，v1.13）
+
+清零点从 `main()` 第一屏挪到两个决策点（跳转 runtime 前、进恢复模式时）。验证方法：
+用 OpenOCD 在 `fml_meta_commit`（副本 A：`0x0800763C`）下硬件断点，每次 `reset halt` +
+`bp` + `resume`，让这一份副本停在"选槽已完成、元数据未落盘"的位置——正好是"进得来但跑不完"。
+
+| 用例 | 操作 | 板上证据 |
+| --- | --- | --- |
+| 正常路径会清 | 复位一次 | boot 打印 `jumping to slot B` 后清；下一次复位跳板读到 `rec slot=A btry=0 seq=135` |
+| 跑不完会累积 | 上述断点手法重复 3 次（每次都在 `meta_commit` 入口被拦下） | 第 4 次复位：`rec slot=A btry=3 seq=140` → `pick B reason=2 btry->1 seq->141` → `jump 0x08015571`，banner 由副本 B 打印 `v1.13`。v1.12 及更早同一手法下 btry 始终是 0，跳板永远换不到 B |
+| 换过去后能稳住 | 再复位一次 | `rec slot=B btry=0 seq=142` → `pick B reason=1` → boot B 正常跳 runtime，`health check armed` → 心跳 1…2 |
+| app 层不受牵连 | 同轮观察 | 断点选在 `meta_commit` 之前，三次拦截期间 app 元数据 btry 一直是 0，没有误触 A/B 回滚 |
+
+恢复模式那条路径也清（`boot_recovery_enter()` 开头）：能进恢复模式说明副本跑完了整个校验流程，
+不该再让跳板把它当坏副本换掉——否则"两槽都坏、靠 shell 救砖"的场景会在 6 次复位后被跳板切到
+另一份、甚至两份都判死。这条与 §8.3.1 的 5 次 give up 是两层保护，互不替代。
