@@ -75,8 +75,15 @@ static void report_reset_cause(void)
 /** 写保护与掉电闸门状态：只做可见化，不阻止启动。 */
 static void report_protection(void)
 {
-    if (bsl_flash_wrp_boot_region() == 0) {
-        /* 量产态应把 S0-S4（跳板 + 两个副本）全保护；未保护只提示，不阻止启动，
+    const uint32_t nwrp = bsl_flash_wrp_boot_nwrp();
+    if (nwrp == 0U) {
+        /* 量产加固态：S0-S4 全保护，boot OTA 收不了包（要升级先 -Action jumper）。 */
+        bsl_uart_puts("[boot] wrp: S0-S4 fully write-protected (boot OTA disabled)\r\n");
+    } else if (nwrp == 0x1EU) {
+        /* 量产推荐档：跳板冻结、两个副本仍可 OTA。这是正常态，不该报 warn。 */
+        bsl_uart_puts("[boot] wrp: jumper S0 frozen, copies A/B writable\r\n");
+    } else {
+        /* 开发态（nWRP=0x1F）以及任何半保护组合：提示，但不阻止启动，
          * 否则一上电就卡住反而更难救。 */
         bsl_uart_puts("[boot] warn: boot region S0-S4 not fully write-protected\r\n");
     }

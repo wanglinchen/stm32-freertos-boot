@@ -7,7 +7,7 @@
 #   S5-S7  0x08020000 384 KB  app 槽 A
 #   S8-S11 0x08080000 512 KB  app 槽 B
 #
-#   .\scripts\flash.ps1 -Mode migrate  # v1.11 -> v1.12 一次性迁移：先写副本 A，再写跳板
+#   .\scripts\flash.ps1 -Mode migrate  # v1.11 -> v1.12 一次性迁移（需 A、B 两份 boot 包）
 #   .\scripts\flash.ps1 -Mode jumper   # 只烧跳板（S0）。跳板一旦烧上，旧布局 boot 就没了
 #   .\scripts\flash.ps1 -Mode boota    # 只烧 boot 副本 A（整包，含 128 B 头）
 #   .\scripts\flash.ps1 -Mode bootb    # 只烧 boot 副本 B（整包）
@@ -49,7 +49,12 @@ if ($Mode -eq 'boot') {
 }
 
 if (-not $JumperBin) { $JumperBin = Join-Path $BootRoot 'jumper\build\jumper.bin' }
-if (-not $BootPkg)   { $BootPkg   = Join-Path $BootRoot 'build\boot_update.bin' }
+# 副本 A 的包叫 boot_update_a.bin、副本 B 的叫 boot_update_b.bin（pack.ps1 -Slot a|b）。
+if (-not $BootPkg) {
+    $bootLeaf = if ($Mode -eq 'bootb') { 'boot_update_b.bin' } else { 'boot_update_a.bin' }
+    $BootPkg  = Join-Path $BootRoot "build\$bootLeaf"
+}
+$BootPkgB = Join-Path $BootRoot 'build\boot_update_b.bin'
 
 # 每个模式只接受链接在该槽的包：A 槽用 runtime.bin 打的 update.bin，
 # B 槽（含 all，因为 all 写 B 槽）用 runtime-b.bin 打的 update-b.bin。
@@ -88,7 +93,8 @@ function Assert-Jumper([string]$Path) {
     $msp   = [BitConverter]::ToUInt32($b, 0)
     $reset = [BitConverter]::ToUInt32($b, 4)
     if (($msp -lt 0x20000000) -or ($msp -gt 0x20020000)) {
-        throw ("跳板 MSP 0x{0:X8} 不在 SRAM 内" -f $msp)
+        throw ("跳板 MSP 0x{0:X8} 不在 SRAM 内。这多半是原型形态（jumper-ram.bin 改名成 jumper.bin 了），" +
+               "跑 .\jumper\build.ps1 -Real 重新生成带向量表的正式版" -f $msp)
     }
     if (($reset -lt 0x08000000) -or ($reset -ge 0x08004000)) {
         throw ("跳板 Reset 0x{0:X8} 不在 S0 内（必须链接在 0x08000000）" -f $reset)
@@ -119,13 +125,21 @@ $needAppPkg  = $Mode -in @('all', 'a', 'b')
 if ($needJumper)  { Assert-Jumper $JumperBin }
 $pkgCopy = $null
 if ($needBootPkg) {
-    if (-not (Test-Path $BootPkg)) { throw "找不到 $BootPkg，先跑 .\scripts\pack.ps1 -Target boot" }
+    if (-not (Test-Path $BootPkg)) { throw "找不到 $BootPkg，先跑 .\scripts\pack.ps1 -Target boot -Slot a|b" }
     $pkgCopy = Assert-BootCopy $BootPkg
     if ($Mode -eq 'boota' -and $pkgCopy -ne 'boota') {
         throw "$BootPkg 里是 $pkgCopy 的镜像，不能烧进副本 A"
     }
     if ($Mode -eq 'bootb' -and $pkgCopy -ne 'bootb') {
         throw "$BootPkg 里是 $pkgCopy 的镜像，不能烧进副本 B"
+    }
+    if ($Mode -eq 'migrate') {
+        if ($pkgCopy -ne 'boota') { throw "$BootPkg 里是 $pkgCopy 的镜像，-Mode migrate 的 $BootPkg 必须是副本 A 包" }
+        if (-not (Test-Path $BootPkgB)) {
+            throw ("迁移要两份 boot 包（先写 B 保证中途掉电还有能跑的副本）：" +
+                   "缺 $BootPkgB，跑 .\scripts\pack.ps1 -Target boot -Slot b")
+        }
+        if ((Assert-BootCopy $BootPkgB) -ne 'bootb') { throw "$BootPkgB 里不是副本 B 的镜像" }
     }
 }
 if ($needAppPkg) {
@@ -140,6 +154,10 @@ if ($needAppPkg) {
 $aAddr = '0x{0:X8}' -f $SlotInfo['a'].Base
 $bAddr = '0x{0:X8}' -f $SlotInfo['b'].Base
 $jAddr = '0x{0:X8}' -f $BootCopy['jumper'].Base
+# 注意：下面拼 OpenOCD 命令时不能写成 ("program {$Pkg} 0x{0:X8} ..." -f ...)，
+# 因为 $Pkg 展开出的 {D:\...} 会被 -f 当成占位符。地址先各自算成字符串，再插值。
+$bootAAddr = '0x{0:X8}' -f $BootCopy['boota'].Base
+$bootBAddr = '0x{0:X8}' -f $BootCopy['bootb'].Base
 
 $lines = @()
 switch ($Mode) {
@@ -148,11 +166,11 @@ switch ($Mode) {
         $lines += 'reset run'
     }
     'boota' {
-        $lines += ("program {$BootPkg} 0x{0:X8} verify" -f $BootCopy['boota'].Base)
+        $lines += "program {$BootPkg} $bootAAddr verify"
         $lines += 'reset run'
     }
     'bootb' {
-        $lines += ("program {$BootPkg} 0x{0:X8} verify" -f $BootCopy['bootb'].Base)
+        $lines += "program {$BootPkg} $bootBAddr verify"
         $lines += 'reset run'
     }
     { $_ -in @('a', 'b') } {
@@ -160,20 +178,24 @@ switch ($Mode) {
         $lines += "program {$UpdateBin} $addr verify"
         $lines += 'reset run'
     }
-    # 迁移：不动 app 槽，也不 mass_erase。
-    # 顺序是"先副本 A、后跳板"：写副本 A 期间 S0 还是旧 boot，掉电只是白写；
-    # 反过来先写跳板，跳板一跳发现副本 A 无效就停机，只能 SWD 重来。
+    # 迁移：不动 app 槽，也不 mass_erase。顺序 B -> 跳板 -> A，每一步掉电都还有能跑的东西：
+    #   1) 写副本 B（S4）：旧布局里 S4 是空闲暂存区，写它不影响正在跑的旧 boot；
+    #   2) 写跳板（S0）：这一刻旧 boot 没了，但 S4 里已有整份副本 B，跳板会选中它；
+    #   3) 写副本 A（S1-S3）：就算写一半掉电，跳板校验 A 失败会退回 B。
+    # 反过来"先写 A 后写跳板"最危险：写 A 已经把旧 boot 的 S1-S3 盖了，此时掉电，
+    # S0 还是旧 boot 的头、身体却烂了 —— 直接砖，只能 SWD。
     'migrate' {
         $lines += 'reset halt'
-        $lines += ("program {$BootPkg} 0x{0:X8} verify" -f $BootCopy['boota'].Base)
+        $lines += "program {$BootPkgB} $bootBAddr verify"
         $lines += "program {$JumperBin} $jAddr verify"
+        $lines += "program {$BootPkg} $bootAAddr verify"
         $lines += 'reset run'
     }
     'all' {
         $lines += 'reset halt'
         $lines += 'stm32f4x mass_erase 0'
         $lines += "program {$JumperBin} $jAddr verify"
-        $lines += ("program {$BootPkg} 0x{0:X8} verify" -f $BootCopy['boota'].Base)
+        $lines += "program {$BootPkg} $bootAAddr verify"
         $lines += "program {$UpdateBin} $bAddr verify"
         $lines += 'reset run'
     }

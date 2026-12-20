@@ -117,7 +117,11 @@ int bsl_flash_wrp_boot_region(void)
     /* v1.12：boot 区 = S0（跳板）+ S1-S3（副本 A）+ S4（副本 B），即 nWRP[4:0]。
      * 位为 0 = 该扇区写保护，所以"五扇区全保护"就是这五个位全 0。
      * 右移必须先做再掩码：直接 &= 会去比 OPTCR 的 bit4..7，恒为 0。 */
-    const uint32_t nwrp = (FLASH_OPTCR >> FLASH_OPTCR_NWRP_S0_S3_POS) & 0x1FUL;
-    return (nwrp == 0U) ? 1 : 0;
+    return (bsl_flash_wrp_boot_nwrp() == 0U) ? 1 : 0;
+}
+
+uint32_t bsl_flash_wrp_boot_nwrp(void)
+{
+    return (FLASH_OPTCR >> FLASH_OPTCR_NWRP_S0_S3_POS) & 0x1FUL;
 }
 

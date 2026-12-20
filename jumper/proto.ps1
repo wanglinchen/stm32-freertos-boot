@@ -28,7 +28,7 @@ $OcdScripts = 'D:/ExPrograms/DevelopTool/Openocd/openocd/scripts'
 
 $PkgA = Join-Path $BuildDir 'boot-v12.bin'
 $PkgB = Join-Path $BuildDir 'boot-v13.bin'
-$JumperBin = Join-Path $BuildDir 'jumper.bin'
+$JumperBin = Join-Path $BuildDir 'jumper-ram.bin'
 $AddrA = 0x08010000
 $AddrB = 0x080E0000
 
@@ -36,7 +36,7 @@ New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 
 function Assert-Tools {
     if (-not (Test-Path $OpenOcd)) { throw "找不到 openocd: $OpenOcd" }
-    if (-not (Test-Path $JumperBin)) { throw "没有 jumper.bin，先跑 .\build.ps1" }
+    if (-not (Test-Path $JumperBin)) { throw "没有 jumper-ram.bin，先跑 .\build.ps1（原型形态，不带 -Real）" }
 }
 
 function Invoke-Ocd([string[]]$Cmds) {

@@ -10,7 +10,9 @@
  * 原型与正式版的差异（只有三处，全在 JUMPER_PROTO 里）：
  *   1) 副本地址用 S4(0x08010000) / S11(0x080E0000) 两个空闲区，而不是 S1-S3 / S4；
  *   2) 支持 4 个串口命令，用来预置 EEPROM 记录（量产后由 boot 自己写，不需要）；
- *   3) 默认不真跳（JUMPER_JUMP=0），只打印决策并把结果写进 0x2001F000 供 SWD 读。
+ *   3) 带 16 项向量表（正式版进 S0，复位时 CPU 要从 0x08000000 取 MSP/Reset）。
+ * 真跳由 JUMPER_JUMP 控制：`build.ps1 -Real` 一律置 1（正式版选了副本却不跳就是砖），
+ * 原型默认 0——只打印决策并把结果写进 0x2001F000 供 SWD 读，加 -Jump 才真跳。
  *
  * 依赖：无。不用 HAL、不用 boot 的 bsl 层，全部裸寄存器（HSI 16 MHz 直跑）。
  */
@@ -755,7 +757,7 @@ static void decide(void)
         __asm volatile ("bx %0" : : "r" (pc));
     }
 #else
-    uart_puts("[jumper] proto: not jumping (JUMPER_JUMP=0)\r\n");
+    uart_puts("[jumper] jump disabled (debug build, JUMPER_JUMP=0), halting\r\n");
 #endif
 
     for (;;) {
@@ -819,6 +821,36 @@ static void proto_shell(void)
 #endif
 
 /* ------------------------------------------------------------ 入口 */
+void reset_handler(void);
+
+#if !JUMPER_PROTO
+/*
+ * Cortex-M 复位时从 0x08000000 取 MSP、+4 取 Reset——正式版进 S0 就必须带这张表，
+ * 否则 CPU 拿到的"栈顶"是 reset_handler 的第一条指令，永远起不来。
+ * 原型版（RAM）由 OpenOCD load 后指定 PC，不经过向量表，所以不生成它。
+ *
+ * 除 Reset 外的异常全部指向 reset_handler：跳板只跑几十行，异常几乎只可能来自
+ * 硬件毛刺，重新决策一次比停在死循环更符合"自恢复"的定位。
+ * 7-10、12-13 是体系结构保留项，填 0；真的跳 0 会再触发 HardFault，落回本表。
+ */
+__attribute__((section(".isr_vector"), used))
+const unsigned long g_isr_vector[16] = {
+    0x20020000UL,                       /* 0  MSP：SRAM 顶部（boot 也用这个值） */
+    (unsigned long)reset_handler,       /* 1  Reset */
+    (unsigned long)reset_handler,       /* 2  NMI */
+    (unsigned long)reset_handler,       /* 3  HardFault */
+    (unsigned long)reset_handler,       /* 4  MemManage */
+    (unsigned long)reset_handler,       /* 5  BusFault */
+    (unsigned long)reset_handler,       /* 6  UsageFault */
+    0UL, 0UL, 0UL, 0UL,                 /* 7-10 保留 */
+    (unsigned long)reset_handler,       /* 11 SVCall */
+    0UL,                                /* 12 DebugMon */
+    0UL,                                /* 13 保留 */
+    (unsigned long)reset_handler,       /* 14 PendSV */
+    (unsigned long)reset_handler        /* 15 SysTick */
+};
+#endif
+
 void c_start(void)
 {
     extern uint32_t _sbss;
@@ -833,7 +865,11 @@ void c_start(void)
 
     mem_zero((void *)dbg, sizeof(*dbg));
 
-    uart_puts("\r\n[jumper] proto build, HSI 16 MHz\r\n");
+#if JUMPER_PROTO
+    uart_puts("\r\n[jumper] proto build (RAM), HSI 16 MHz\r\n");
+#else
+    uart_puts("\r\n[jumper] S0 resident, HSI 16 MHz\r\n");
+#endif
 
 #if JUMPER_PROTO
     proto_shell();

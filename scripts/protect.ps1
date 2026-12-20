@@ -81,12 +81,22 @@ if {`$new == `$optcr} {
 mww 0x40023C0C 0xF3
 mww 0x40023C08 0x08192A3B
 mww 0x40023C08 0x4C5D6E7F
+echo [format "unlocked OPTCR = 0x%08X (LOCK=%d)" [rd32 0x40023C14] [expr {[rd32 0x40023C14] & 0x1}]]
+# OPTLOCK(bit0) 必须为 0 才允许编程：不清它，写进去的只是寄存器镜像，复位后从 flash 重载就变回去了
+mww 0x40023C14 [expr {`$new & ~0x1}]
 echo [format "write OPTCR = 0x%08X" `$new]
-mww 0x40023C14 `$new
-mww 0x40023C14 [expr {`$new | 0x2}]
+mww 0x40023C14 [expr {(`$new & ~0x1) | 0x2}]
 sleep 500
+set sr [rd32 0x40023C0C]
+if {`$sr & 0x10} {
+    echo [format "ERROR: WRPERR set, SR=0x%08X —— 选项字节没写进去" `$sr]
+}
 set after [rd32 0x40023C14]
 echo [format "result OPTCR = 0x%08X  (nWRP\[4:0\]=0x%02X)" `$after [expr {(`$after >> 16) & 0x1F}]]
+set want [expr {(`$new >> 16) & 0x1F}]
+if {((`$after >> 16) & 0x1F) != `$want} {
+    echo [format "ERROR: nWRP 仍是 0x%02X，期望 0x%02X" [expr {(`$after >> 16) & 0x1F}] `$want]
+}
 reset
 shutdown
 "@

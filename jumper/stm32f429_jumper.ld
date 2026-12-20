@@ -1,9 +1,9 @@
 /*
  * 跳板正式版链接脚本（进 S0：0x08000000 + 16 KB）。
  *
- * 注意：现在还没有接线。本文件只用于 `build.ps1 -Real` 的编译验证，
- * 不要烧进 0x08000000——那会顶掉当前正在跑的 boot（S0-S3 运行区）。
- * 真正落地前必须先完成迁移 9 步（见 docs/design/boot-recovery.md §8）。
+ * 本形态由 `build.ps1 -Real` 产出 jumper.bin（首 8 字节 = MSP + Reset），
+ * 向量表来自 main.c 的 g_isr_vector（`.isr_vector` 段固定在最前）。
+ * 烧写走 scripts/flash.ps1（-Mode jumper 或 -Mode migrate），不要手点 hex。
  *
  * 代码预算 4 KB，剩下的 12 KB 是留给将来可能的签名校验的余量。
  */
@@ -17,6 +17,12 @@ MEMORY
 
 SECTIONS
 {
+    /* 向量表必须在 0x08000000 最前面：复位时 CPU 从这里取 MSP 与 Reset。 */
+    .isr_vector :
+    {
+        KEEP(*(.isr_vector))
+    } > FLASH
+
     .text :
     {
         KEEP(*(.text.reset))

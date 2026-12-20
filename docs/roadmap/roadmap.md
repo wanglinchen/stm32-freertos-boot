@@ -3,7 +3,7 @@
 | 项 | 内容 |
 | --- | --- |
 | 更新日期 | 2026-12-20 |
-| 对应当前实现 | boot v1.12（代码已落地，**未上板**）：跳板 S0 16 KB + boot A 48 KB（S1-S3）+ boot B 64 KB（S4），`boot-a.bin`/`boot-b.bin` 各 29156 B（副本 A 的 59.5%）；日志 USART1 / 升级口 USART3 |
+| 对应当前实现 | boot **v1.12（已上板验证 2026-12-20）**：跳板 S0 16 KB + boot A 48 KB（S1-S3）+ boot B 64 KB（S4），`boot-a.bin`/`boot-b.bin` 各 29300 B（副本 A 的 59.8%）；日志 USART1 / 升级口 USART3 |
 | 用途 | 回答“还差什么、为什么差、下一步做什么”，避免每次重新盘点 |
 | 设计文档 | `docs/design/boot-recovery.md`——跳板 + boot 双副本，代码与脚本已落地（v1.12），静态验证全绿 |
 
@@ -49,7 +49,7 @@
 | — | ~~USB 升级通道（CDC-ACM）~~ | **已实现（v1.8）**：`bsl/bsl_usb.c` 约 2.5 KB，`usbup a\|b\|boot` + 上电窗口 `R` 进 shell；CDC 复用 YMODEM 与同一套校验 | 台架已验证核初始化与失败收摊，**PC 侧枚举 + 整包传输待插线** | — |
 | P3 | 其它升级通道（CAN/网络） | 只剩串口 + SD + USB 三条路 | 现场若连 USB 都没有就只能拆机 | 网络升级应在 runtime 做（见下） |
 | P3 | **无线 OTA（runtime 侧下载 → 写另一槽 → 置 pending）** | boot 侧校验/回滚已齐，runtime 侧 `fml` 还只有 `.gitkeep` | 现场必须人到现场插卡或接线 | 需 WiFi 模组 AT 或 lwIP；写 Flash 的代码必须放 SRAM |
-| P2 | ~~消除 boot 自更新掉电窗口~~ | **已实施（v1.12，未上板）**：跳板 S0 16 KB + boot A 48 KB + boot B 64 KB，总量不变；`flash.ps1 -Mode migrate` 一次性迁移 | 遗留风险只剩"跳板自身损坏"，S0 由 WRP `jumper` 档冻结 | 上板验证 T1–T7（见 `docs/design/boot-recovery.md` §10） |
+| P2 | ~~消除 boot 自更新掉电窗口~~ | **已实施并上板验证（v1.12）**：跳板 S0 16 KB + boot A 48 KB + boot B 64 KB；`flash.ps1 -Mode migrate` 一次性迁移成功；boot OTA 写非活动副本、活动副本全程未被擦；擦掉副本头/中段后跳板分别按 magic/crc 回退 | 遗留风险只剩"跳板自身损坏"，S0 已由 WRP `jumper` 档（`nWRP=0x1E`）冻结并实测生效 | 剩余未测：T2 三次失败回退、T4 双副本全坏、T7 拿错副本包、八点掉电注入（见 `docs/design/boot-recovery.md` §10.1） |
 | P3 | 升级包压缩 / 差分升级 | 无 | 大包传输慢 | 需先在 runtime 侧定分区余量 |
 
 ## 3. 验证债（代码写了但没上板）
@@ -66,7 +66,7 @@
 | 恢复模式命令行 | 两槽都擦空 → 上电看 `boot> `，逐个执行 `info`/`floor`/`slot b`/`bootinfo`/`reboot` |
 | **防降级 floor** | 两槽 v2/v3 → `floor 3` 后复位，v2 槽应打印 `below floor v3, rejected`；再 `floor 0` 恢复 |
 | **验签拒绝路径** | 用 `mkupdate.py --unsigned` 打一个包 → 板上应收 `unsigned image (-8)`；改一个字节 → `signature mismatch (-9)` |
-| **boot 自更新** | `pack.ps1 -Target boot -Slot b` → `ota-send.ps1 -Target boot -Slot b` → 复位后跳板直接跳进副本 B（无搬运）；再测"写副本到一半拔电"（活动副本不受影响，重启仍能起） |
+| ~~**boot 自更新**~~ | **已实测（2026-12-20）**：跑在 A 上串口推 B 包 → `target copy B (active is A)` → `done: v15 sig=ok` → `new copy committed` → 复位跳板选 B，A 全程未被擦 |
 | **USART3 变体** | `build.ps1 -Uart 3` 构建后接 PC10/PC11，确认日志与升级都能走通（SD 卡 1 位模式不占这两根脚，可同时用） |
 | **SD 卡认卡与读块（v1.6/v1.7）** | 插一张 FAT32 卡 → 恢复模式 `sd`，确认 `card : sdhc/sdxc blocks=..` 且 `source : file RUNTIME.BIN ..`；拔卡应报 `absent` |
 | **SD 卡升级（v1.7 文件模式）** | 把 `update.bin` 改名 `RUNTIME.BIN` 拷进 FAT32 卡根目录 → `sdupdate b` → 观察 `from RUNTIME.BIN`、`[sd] ` 进度、`done, rebooting into slot B`；再测坏包（改一个字节）应停在 `crc/signature mismatch` 且不动 Flash；再把 `BOOT.BIN` 敲成 `sdupdate a`，应在擦除前报 `outside target`；`sdupdate boot` 拿当前运行副本的包应报 `package targets the running copy` |
@@ -76,18 +76,20 @@
 | **USB 整包升级（v1.8）** | `usbup a` 后跑 `ota-send.ps1 -Port COMx -NoTrigger`，确认块 0/1024 B 块/EOT 握手全过、`[ota] done:` 后复位进新镜像；再测中途拔线应回 `upgrade failed` 并回落原槽 |
 | **USB 与 SD 互斥（v1.8）** | 先 `sdupdate b` 再 `usbup a`（或反过来），确认后起的通道仍然工作（PLL 被重配） |
 
-**当前阻塞**：本机 OpenOCD 报 `unable to find a matching CMSIS-DAP device`，FireDAP-Pro 未连接或目标板未上电，所有上板项都停在“代码就绪、未验证”。
-已完成的静态实证：两路 UART 变体 0 error 0 warning、两个包 `--dump` 自检通过、`check_parity.py` 通过、`verify_sha.py` 对拍通过。
+**当前状态（2026-12-20）**：SWD 可用（CMSIS-DAPv2 `3F5119D7615C39E0`，`Cortex-M4 r0p1`、`SWD DPIDR 0x2ba01477`），
+迁移、副本切换、boot 自更新、WRP jumper 档、恢复模式 CLI 都已在本轮上板跑通，明细见
+`docs/design/boot-recovery.md` §10.1 与 `docs/reqs/acceptance-ledger.md` §2.1。
 **SD 卡通道额外缺口**：新 boot 已上板跑通启动链，但 `bsl_sd` 的认卡 + 文件升级还没插卡跑过一次——
 一旦认卡失败，先看 `sd` 命令报什么（`absent` = 根本没应答，`source : raw block` = 卡不是 FAT32 或没找到 `RUNTIME.BIN`，`bad package header` = 找到包但头部非法）。
 
-**v1.12 专项（未上板）**：迁移 `flash.ps1 -Mode migrate`、跳板六场景、boot 双副本掉电注入 T3、`bootinfo`、拿错副本的包 T7，
-逐条见 `docs/design/boot-recovery.md` §10。
+**v1.12 专项还剩这些没测**：T2（连烧三次失败 → 回退）、T4（两副本同时坏 → 停机 + BOOT0 DFU）、
+T7（拿错副本的包 → `FML_SD_ERR_ACTIVE`）、八点掉电注入（本轮用"擦扇区挖洞"近似覆盖了介质状态）。
+跳板正式版已有向量表（`g_isr_vector`，2858 B），`-Real` 构建与 `flash.ps1` 双重自检。
 
 ## 4. 建议顺序
 
 1. 接板上电 → `protect.ps1 -Action query` 确认 `RDP=0xAA`、`nWRP[4:0]` → 手测 REQ-LED-001 与 REQ-SAFE-001；
-2. **先做一次性迁移** `flash.ps1 -Mode migrate`（v1.11 → v1.12，不动 app 槽）→ 确认跳板 banner、`bootinfo` 能读出副本 A；
+2. **先做一次性迁移** `flash.ps1 -Mode migrate`（v1.11 → v1.12，顺序 副本 B → 跳板 → 副本 A，不动 app 槽）→ 确认跳板 banner、`bootinfo` 能读出副本 A；
 3. 再 `flash.ps1 -Mode all`（跳板 + 副本 A + B 槽镜像）→ 确认 `pvd:`、`meta:`、`floor:` 与 `slot A/B:` 日志；
 4. 烧一次启动即异常的测试镜像，验证 `last panic:` → `count` 递增 → `rollback:`；
 5. 用 `ota-send.ps1` 走一遍 app 升级（整包 + 验签），再测“传输中拔线”后的恢复；

@@ -49,4 +49,12 @@ void bsl_flash_read(uint32_t addr, uint8_t *dst, uint32_t len);
  */
 int bsl_flash_wrp_boot_region(void);
 
+/**
+ * @brief  boot 区五个扇区的原始 nWRP[4:0]（位为 0 = 该扇区已写保护）。
+ *
+ * 只给日志分类用：0x00 全保护、0x1E "跳板冻结 + 副本可写"（量产推荐）、
+ * 0x1F 全可写（开发期）。拿原始值而不是布尔，是为了让这三种状态在串口日志里分得开。
+ */
+uint32_t bsl_flash_wrp_boot_nwrp(void);
+
 #endif /* BSL_FLASH_H */

@@ -423,7 +423,11 @@ boot> usbup a          # 也支持 b / boot；boot 目标写非活动副本后�
 1. **boot 区写保护**：`scripts/protect.ps1` 三个档位——
    `-Action enable` 保护 S0-S4（app 跑飞误擦 boot 会得到 `WRPERR`，但 boot OTA 也一起废掉）；
    `-Action jumper` 只保护跳板 S0（**量产推荐**：跳板冻结、两个副本仍可 OTA）；
-   `-Action disable` 解除。boot 自己不修改选项字节，只在启动时读 OPTCR 报一句状态。
+   `-Action disable` 解除。boot 自己不修改选项字节，只在启动时读 OPTCR 报一句状态：
+   `wrp: S0-S4 fully write-protected` / `wrp: jumper S0 frozen, copies A/B writable` /
+   `warn: boot region S0-S4 not fully write-protected`。
+   写选项字节必须清 `OPTCR.OPTLOCK`(bit0) 再置 `OPTSTRT`，否则只改了寄存器镜像（同会话读回"成功"、
+   换会话就从 flash 重载回旧值）——这正是上板时抓到的那个坑。
 2. **IWDG 正常运行归 app**：boot 正常路径不启动 IWDG，`fml_jump_to_image()` 也不碰它；
    唯一例外是故障驻留环（`bsl_wdt_start_fault()`，6 s 不喂，靠复位收场，v1.10）。
 3. **复位源先说清楚**：读 `RCC_CSR` 打印 `reset cause: por|pin|iwdg|wwdg|sft|bor`，随后清标志。
@@ -764,8 +768,13 @@ cd ..\boot
 .\scripts\pack.ps1 -Slot b      # B 槽包：默认取 runtime-b.bin    -> update-b.bin
 .\scripts\pack.ps1 -Target boot -Slot a -Ver 13   # boot 副本 A 包 -> boot_update_a.bin
 .\scripts\pack.ps1 -Target boot -Slot b -Ver 13   # boot 副本 B 包 -> boot_update_b.bin
+# 跳板：原型形态（RAM，给 proto.ps1）= jumper-ram.bin；正式形态（进 S0）= jumper.bin
+cd jumper
+.\build.ps1                                          # -> build\jumper-ram.bin（原型）
+.\build.ps1 -Real                                    # -> build\jumper.bin（带向量表，可烧 S0）
+cd ..
 .\scripts\flash.ps1 -Mode migrate -DryRun             # v1.11 -> v1.12 一次性迁移，先看命令
-.\scripts\flash.ps1 -Mode migrate                     # 先烧副本 A、再烧跳板（不动 app 槽）
+.\scripts\flash.ps1 -Mode migrate                     # 副本 B -> 跳板 -> 副本 A（不动 app 槽）
 .\scripts\flash.ps1 -Mode all                         # 全片擦除 + 跳板 + 副本 A + B 槽镜像
 .\scripts\flash.ps1 -Mode jumper|boota|bootb          # 只换某一段
 .\scripts\flash.ps1 -Mode a|b                         # 只换 app 槽（0x08020000 / 0x08080000）
@@ -773,6 +782,8 @@ cd ..\boot
 ```
 
 `-Mode` 是 `all` / `migrate` / `jumper` / `boota` / `bootb` / `a` / `b`。
+`migrate` 走 **副本 B → 跳板 → 副本 A**：写 S4 时旧 boot 还在跑，写跳板时 S4 里已有整份 B，
+写 A 半途掉电跳板还能退回 B，所以这一次性迁移本身是掉电安全的，代价是两份 boot 包都得先打好。
 **`-Mode boot` 已废弃并会直接报错**：`boot.bin` 现在链接在 `0x08004080`，
 烧到 `0x08000000` 会整体错位 128 B（旧脚本的习惯命令，必须拦住）。
 `pack.ps1 -Target boot` 会校验 Reset 落在任一副本的 payload 区间，防止把 app 包当 boot 包打。
@@ -788,7 +799,18 @@ cd ..\boot
 剥头只在"要把 payload 单独放到别处"时才需要，v1.12 已经不需要这个动作。
 
 两份 payload 来自同一份源码、按两个基址各链一遍（`stm32f429_boot.ld` / `_b.ld`），
-所以 `boot-a.bin` 与 `boot-b.bin` 尺寸相同（当前 29156 B）但内容不同。
+所以 `boot-a.bin` 与 `boot-b.bin` 尺寸相同（当前 29300 B）但内容不同。
+
+跳板同理有两个产物，但**不能混用**：
+
+| 产物 | 构建命令 | 首 8 字节 | 用途 |
+|---|---|---|---|
+| `jumper\build\jumper.bin` | `jumper\build.ps1 -Real` | `00 00 02 20` + Reset | `flash.ps1` 烧到 S0，复位后 CPU 直接从这张表取 MSP |
+| `jumper\build\jumper-ram.bin` | `jumper\build.ps1` | 首字是 `reset_handler` 的指令 | 只给 `proto.ps1` 用：OpenOCD 灌进 SRAM 后指定 PC |
+
+正式版必须有向量表（`main.c` 的 `g_isr_vector`，`.isr_vector` 段固定在 `0x08000000`），
+否则复位时 CPU 会把代码字节当栈顶，芯片永远起不来。`build.ps1 -Real` 收尾自检这一点，
+`flash.ps1` 的 `Assert-Jumper` 也会再拦一次（报错会提示"先跑 `-Real`"）。
 
 - `build.ps1` 链接成功后自动比对 `boot_update_a.bin` / `_b.bin` 的包头与对应 `boot-{a,b}.bin`：
   - 包头 `crc32` 与包内 payload 实测不符 → **ERROR 包自身损坏**；
@@ -812,9 +834,10 @@ python boot\tools\check_parity.py    # 退出码 0=一致；1=差异，会打印
 **两个 `.ld` 的 ORIGIN/LENGTH 与 `fml_image.h` 对齐**，
 以及 `mkupdate.py` 的 `HDR_SIZE`/`SIG_OFF` 与 C 侧 `fml_image_hdr_t` 对齐。
 
-当前 boot 体积（v1.12，`-Os`，两份副本同尺寸）：`text 29140 B / data 16 B / bss 7080 B`，
-`boot-a.bin 29156 B` = 副本 A 容量（49024 B）的 **59.5%**，`boot-b.bin` = 副本 B（65408 B）的 44.6%。
-比 v1.11 的 28920 B 多 236 B：`fml_sdupdate.c` 里 SD 路径的"按包选副本 + 拒绝自身副本"逻辑。
+当前 boot 体积（v1.12，`-Os`，两份副本同尺寸）：`text 29284 B / data 16 B / bss 7080 B`，
+`boot-a.bin 29300 B` = 副本 A 容量（49024 B）的 **59.8%**，`boot-b.bin` = 副本 B（65408 B）的 44.8%。
+比 v1.11 的 28920 B 多 380 B：`fml_sdupdate.c` 的"按包选副本 + 拒绝自身副本"逻辑，
+以及写保护日志的三态分类。
 新增代码没有 `.ramfunc`（搬运器已删）。
 （链接期用 `-Wl,--no-warn-rwx-segments` 消掉 `LOAD segment with RWX permissions` 噪音。）
 

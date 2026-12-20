@@ -89,6 +89,21 @@
 | USART3 端到端（A 槽） | `ota-send -Port COM5 -ResetVia openocd` | `[ota] done: v9 payload=24804 crc=0xE2861B66 sig=ok` → `upgrade ok, rebooting` |
 | USART3 端到端（B 槽） | 同上，包换 `update-b.bin` | `[ota] done: v5 payload=24960 crc=0x6E301474 sig=ok` |
 
+### 2.1 v1.12 跳板 + boot 双副本（2026-12-20，F429 挑战者 V2，CMSIS-DAP）
+
+| 用例 | 操作 | 实测 |
+| --- | --- | --- |
+| 一次性迁移 | `flash.ps1 -Mode migrate` | 三步 `Verified OK`（B@`0x08010000`→跳板@`0x08000000`→A@`0x08004000`）；复位后 `[jumper] S0 resident` → `pick A reason=1` → `jump 0x0800928D` → boot v1.12 → app，runtime heartbeat 正常 |
+| 跳板记录优先 | 复位观察 | `rec slot=B btry=0 seq=13` → `pick B reason=1` → `jump 0x080152A9` |
+| 跳板无记录 | CLI `bootclear` 后复位 | `rec none` → `pick A reason=3`（同版本取 A） |
+| 副本头损坏 | 擦 S1（整段 A 头）后复位 | `A ... invalid (magic)` → `pick B`，启动链完整 |
+| 副本 payload 半写 | 擦 S2（A 的 payload 中间）后复位 | `A ... invalid (crc32)` → `pick B`，启动链完整 |
+| boot 自更新（写非活动副本） | 跑在 A 上，`ota-send -Port COM5 -Target boot` 推 B 包 | `target copy B @0x08010000 (active is A)` → `done: v15 payload=29156 crc=0x8F8E43FA sig=ok` → `new copy committed, rebooting` → 跳板 `B v15` → `pick B`；**A 全程未擦** |
+| WRP jumper 档 | `protect.ps1 -Action jumper` → 新会话 `-Action query` | `nWRP[4:0]=0x1E`（S0 已保护、A/B 可写）；`-Mode jumper` 烧 S0 报 WRPERR 失败，`-Mode boota` 仍 `Verified OK` |
+| 写保护日志三态 | 复位 | `[boot] wrp: jumper S0 frozen, copies A/B writable`（不再误报 not fully protected） |
+| 恢复模式 | 400 ms 窗口发 `R`，进 shell | `bootinfo` → `active: B (from record, btry=0 seq=23)`、`copy A/B ok v16 crc` 与构建一致；`sig` 列出 app/slot 与 boot 两副本四个签名；`bootclear` → `record cleared, jumper falls back to version` |
+
+
 ## 3. 只能人工判定的项（请在板前逐条打勾）
 
 | 项 | 怎么测 | 期望 |
@@ -107,5 +122,10 @@
   只是告警不影响结果；如需彻底对齐，可在 EOT 握手后不再补 `'C'`。
 - 等块 0 期间设备每秒重发 `'C'`，上位机可能把它读成"响应"——`ota-send.ps1` 里已按
   "跳过 `'C'`、只在 ACK/NAK/超时才处理"处理；第三方终端（SecureCRT 等）不受影响（它们自己就是发送方）。
-- 写保护当前未启用（`nWRP` 全 1），boot 每轮都打印 `warn: boot sectors S0-S4 not fully write-protected`，
-  量产前用 `scripts/protect.ps1 -Action enable` 收口。
+- 写保护：v1.12 已上板验证 **jumper 档**（`nWRP=0x1E`，S0 冻结、A/B 可写，boot OTA 仍可用）。
+  `-Action enable`（S0-S4 全保护）会在关掉 boot OTA 的同时把 boot 自己锁死，只在量产出厂时收口。
+  开发期回到全可写：`protect.ps1 -Action disable`。
+- `protect.ps1` 写选项字节时必须先清 `OPTCR.OPTLOCK`（bit0），否则 `mww` 只改寄存器镜像：
+  同一会话读回"成功"，换新会话就从 flash 重载成旧值。脚本已修，并在写后检查 `FLASH_SR.WRPERR`。
+- `ota-send.ps1` 在 boot 升级完成后会读到"空块未 ACK（0xFFFFFFFF）"——设备此时已经在 reboot，
+  末尾判定仍为 ok。属告警噪音，不影响结果。
