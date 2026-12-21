@@ -48,7 +48,7 @@ if ($Mode -eq 'boot') {
            "只烧副本用 -Mode boota / bootb，首次迁移用 -Mode migrate。")
 }
 
-if (-not $JumperBin) { $JumperBin = Join-Path $BootRoot 'build\jumper.bin' }
+if (-not $JumperBin) { $JumperBin = Join-Path $BootRoot 'build\boot-s0.bin' }
 # 副本 A 的包叫 boot_update_a.bin、副本 B 的叫 boot_update_b.bin（pack.ps1 -Slot a|b）。
 if (-not $BootPkg) {
     $bootLeaf = if ($Mode -eq 'bootb') { 'boot_update_b.bin' } else { 'boot_update_a.bin' }
@@ -85,7 +85,7 @@ function Assert-BootCopy([string]$Path) {
 }
 
 function Assert-Jumper([string]$Path) {
-    if (-not (Test-Path $Path)) { throw "找不到 $Path，先跑 .\jumper\build.ps1 -Real" }
+    if (-not (Test-Path $Path)) { throw "找不到 $Path，先跑 .\scripts\build.ps1 -Slot s0" }
     $b = [IO.File]::ReadAllBytes($Path)
     if ($b.Length -gt $BootCopy['jumper'].Size) {
         throw ("跳板 {0} B 超过 S0 的 {1} B" -f $b.Length, $BootCopy['jumper'].Size)
@@ -93,8 +93,8 @@ function Assert-Jumper([string]$Path) {
     $msp   = [BitConverter]::ToUInt32($b, 0)
     $reset = [BitConverter]::ToUInt32($b, 4)
     if (($msp -lt 0x20000000) -or ($msp -gt 0x20020000)) {
-        throw ("跳板 MSP 0x{0:X8} 不在 SRAM 内。这多半是原型形态（jumper-ram.bin 改名成 jumper.bin 了），" +
-               "跑 .\jumper\build.ps1 -Real 重新生成带向量表的正式版" -f $msp)
+        throw ("跳板 MSP 0x{0:X8} 不在 SRAM 内。这多半是原型形态（jumper-ram.bin 改名成 boot-s0.bin 了），" +
+               "跑 .\scripts\build.ps1 -Slot s0 重新生成带向量表的正式版" -f $msp)
     }
     if (($reset -lt 0x08000000) -or ($reset -ge 0x08004000)) {
         throw ("跳板 Reset 0x{0:X8} 不在 S0 内（必须链接在 0x08000000）" -f $reset)

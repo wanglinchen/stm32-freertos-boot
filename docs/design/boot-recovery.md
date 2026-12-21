@@ -5,7 +5,7 @@
 > 升级途中掉电只能 SWD 恢复的那个窗口也随之消失（见 `bootloader.md` §7）。
 >
 > 已完成：
-> - `boot/jumper/`：跳板（链在 `0x08000000`，16 KB），六个决策场景真机跑通（§4.4），
+> - `boot/project/s0/`：跳板（链在 `0x08000000`，16 KB），六个决策场景真机跑通（§4.4），
 >   正式形态 2743 B / 4 KB 预算。
 > - boot 侧代码：`fml_image.h` 新分区宏、`fml_bootslot.c` 记录、`fml_bootota.c` 重写
 >   （删 `copy_ram` / `boot_guard` / pending）、`fml_sdupdate.c`、`bsl_flash.c`、`boot_cli.c`、
@@ -141,7 +141,7 @@ runtime 崩溃与 boot 无关，走 app 侧自己的 `btry`（`fml_meta`），�
 
 ### 4.4 原型验证（已做）
 
-`boot/jumper/` 是本文 §4.2 决策逻辑的可运行原型，三个刻意的减法：
+`boot/project/s0/main.c` 是本文 §4.2 决策逻辑的同一份实现，当初先用 RAM 原型验过，三个刻意的减法：
 
 | 项 | 正式版 | 原型 |
 | --- | --- | --- |
@@ -168,7 +168,9 @@ runtime 崩溃与 boot 无关，走 app 侧自己的 `btry`（`fml_meta`），�
 - `seq` 在两副本间交替累加、每次 +1，`CRC16` 覆盖前 8 字节，回读校验通过——写法则与 `fml_meta_commit` 一致。
 - 原型跑在 RAM 时，`VTOR` 仍是 boot 的值、`.bss` 由 `reset_handler` 自己清；正式版进 Flash 后这段逻辑不变。
 
-复现：`boot\jumper\build.ps1` → `boot\jumper\proto.ps1 -Action setup` → `-Action demo` → `-Action clean`。
+复现（历史）：原型形态已不在构建链里——`project/s0/main.c` 仍保留 `JUMPER_PROTO=1` 分支，
+但 `scripts/build.ps1 -Slot s0` 只产正式形态，原 `proto.ps1` 与 RAM 链接脚本已随原型阶段结束删除。
+（当时流程：`build.ps1 -Real` 之外再用 RAM 形态 → `proto.ps1 -Action setup` → `-Action demo` → `-Action clean`。）
 
 ## 5. EEPROM 记录
 
@@ -261,8 +263,8 @@ u16 rsvd
 4. 烧 **boot B** 到 `0x08010000`（`boot_update_b.bin`，整包含 128 B 头）。S4 在旧布局里空闲，写入无害。
 5. SWD 读回 `0x08010000` 校验，确认副本 B 是好的——它是第 6 步之后唯一能跑的东西。
 6. 烧 **跳板** 到 `0x08000000`。跳板落地的瞬间板子就能启动，且必然选 B。
-   跳板是 `jumper\build.ps1 -Real` 的产物 `jumper.bin`，首 8 字节 = 向量表（MSP `0x20020000` + Reset）；
-   没有向量表的 `jumper-ram.bin` 只能由 `proto.ps1` 灌进 SRAM，**绝不能烧进 S0**。
+   跳板是 `scripts\build.ps1 -Slot s0` 的产物 `build\boot-s0.bin`，首 8 字节 = 向量表（MSP `0x20020000` + Reset）；
+   没有向量表的镜像**绝不能烧进 S0**（`flash.ps1` 的 `Assert-Jumper` 会拦）。
 7. 烧 **boot A** 到 `0x08004000`（`boot_update_a.bin`），读回校验。此后跳板按版本号/记录选 A。
 8. 清 EEPROM 的 boot 槽记录（`bootclear`）。旧记录格式不同，会被 magic/CRC 挡掉，
    跳板走"记录无效→按版本号选"分支，也能启动，但显式清掉更干净。
@@ -281,7 +283,7 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
 | --- | --- | --- |
 | `boot/fml/fml_image.h` | 新增 `FML_JUMPER_BASE/SIZE`、`FML_BOOT_A_BASE/SIZE/SECTOR_*`、`FML_BOOT_B_*`；删 `FML_BOOT_STAGE_*` 与 `FML_BOOT_RUN_*` | 已做 |
 | `boot/fml/fml_bootslot.h/.c` | 新增：boot 槽记录双副本，骨架抄 `fml_meta.c` | 已做 |
-| `boot/jumper/`（新工程） | `main.c` / `stm32f429_jumper.ld`（ORIGIN `0x08000000`，LENGTH 16K，`.isr_vector` 在最前）/ `stm32f429_jumper_ram.ld`（RAM 原型）/ `build.ps1`（`-Real` 出 `jumper.bin`，否则 `jumper-ram.bin`）/ `proto.ps1` | 已做（`g_isr_vector` 提供 16 项向量表，`-Real` 构建自带 MSP/Reset 自检） |
+| `boot/project/s0/` | `main.c`（跳板全部代码，不 include boot 任何头）/ `stm32f429_s0.ld`（ORIGIN `0x08000000`，LENGTH 16K，`.isr_vector` 在最前）；构建入口在 `boot/scripts/build.ps1 -Slot s0`，产物 `build/boot-s0.bin` | 已做（`g_isr_vector` 提供 16 项向量表，构建自带 MSP/Reset 自检） |
 | `boot/fml/fml_bootota.c` | `receive` 目标改非活动副本；删 `boot_guard` 与 `copy_ram`、pending 三件套 | 已做 |
 | `boot/project/stm32f429_boot.ld` | ORIGIN `0x08004080`（不是 `0x08004000`，前面 128 B 是副本头），LENGTH 48K−128 | 已做 |
 | `boot/project/stm32f429_boot_b.ld` | **新增**：与 A 版只差 ORIGIN `0x08010080` / LENGTH 64K−128 | 已做 |
@@ -309,7 +311,7 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
 - 产物核对：`boot-a.bin` / `boot-b.bin` 各 29812 B（Reset `0x08009385` / `0x08015385`）；
   `boot_update_a.bin` / `boot_update_b.bin` 各 29940 B，`mkupdate --dump` 验签通过。
   比初版 29300 B 多 512 B，全部来自 §10.1 第 4 条那个"擦除前判归属"的预检与它的提示文案。
-- 跳板：`jumper/build.ps1 -Real` 收尾自检首 8 字节必须是 `0x20020000` + S0 内的 Thumb Reset。
+- 跳板：`scripts/build.ps1 -Slot s0` 收尾自检首 8 字节必须是 `0x20020000` + S0 内的 Thumb Reset。
 
 ### 10.1 上板实测（2026-12-20，野火 F429 挑战者 V2 + CMSIS-DAP）
 
@@ -345,7 +347,7 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
    先按包内 Reset（payload+4，清 Thumb 位）判归属，落在活动副本区间直接拒 `FML_SD_ERR_ACTIVE (-11)`，
    落在两个区间之外拒 `-8`，两种都**一个字节都不擦**；SD 路径本来就是这个语义，现在三条链路一致。
 
-生产/调试的差异：`build.ps1` 的原型与正式产物**不再共用文件名**（`jumper-ram.bin` / `jumper.bin`），
+生产/调试的差异：跳板的产物名当时从 `jumper.bin` 分出原型版（现统一为 `build/boot-s0.bin`，原型形态已移除），
 `flash.ps1 -Mode migrate` 顺序改为 **副本 B → 跳板 → 副本 A**（见 §8），迁移过程本身掉电安全。
 
 ## 11. 风险与取舍
@@ -361,7 +363,7 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
   字节写坏的风险，所以量产板不该有这条路径。
 - **boot 上限降到 48 KB**：当前 29812 B，余量 18.8 KB。boot 后续若要加功能（比如更大的
   恢复模式、USB DFU），会先撞这个上限而不是 1 MB 总容量。
-- **产物变多**：`jumper.bin` + `boot-a.bin` + `boot-b.bin`，再加两个包。卡上仍只放一个 `BOOT.BIN`：
+- **产物变多**：`boot-s0.bin` + `boot-a.bin` + `boot-b.bin`，再加两个包。卡上仍只放一个 `BOOT.BIN`：
   写哪个副本由包内 Reset 决定，落在当前运行的副本会被拒——用户不用记"我现在是 A 还是 B"。
 - **安全启动走不通**：跳板验签名会顶破 4 KB，扩 S0 又会让 boot A 小于 28.5 KB。1 MB 单 bank
   上这个需求解不掉，要解决得换 2 MB 双 bank 器件（`STM32F429IIT6`，同 LQFP176）。

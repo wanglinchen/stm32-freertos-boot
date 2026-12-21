@@ -1,18 +1,19 @@
 /**
  * @file    main.c
- * @brief   跳板原型（RAM 版）：读 EEPROM 记录 -> 验两份 boot 副本 -> 选一份 -> 跳。
+ * @brief   跳板（S0）：读 EEPROM 记录 -> 验两份 boot 副本 -> 选一份 -> 跳。
  *
- * 为什么先做原型、且跑在 RAM 里：
- *   正式方案要把跳板烧到 0x08000000（S0），一旦烧错就把现有 boot 顶掉、板子起不来，
- *   而跳板量产前还要开 WRP 永久冻结。所以先把"决策逻辑"单独验完：
- *   代码链在 0x20000000、由 OpenOCD 直接 load + resume，不动任何 Flash。
+ * 为什么单独编译、不并进 boot：
+ *   跳板的全部价值在于"boot 坏掉时它还能跑"。它不能 include boot 的任何头/源
+ *   （bsl/fml/apl 一行都不用），串口输出、EEPROM 读、CRC 校验全部裸寄存器重写。
+ *   代价是重复代码，收益是"boot 编译挂了，跳板仍然编得出来、仍然能验"。
  *
- * 原型与正式版的差异（只有三处，全在 JUMPER_PROTO 里）：
- *   1) 副本地址用 S4(0x08010000) / S11(0x080E0000) 两个空闲区，而不是 S1-S3 / S4；
- *   2) 支持 4 个串口命令，用来预置 EEPROM 记录（量产后由 boot 自己写，不需要）；
- *   3) 带 16 项向量表（正式版进 S0，复位时 CPU 要从 0x08000000 取 MSP/Reset）。
- * 真跳由 JUMPER_JUMP 控制：`build.ps1 -Real` 一律置 1（正式版选了副本却不跳就是砖），
- * 原型默认 0——只打印决策并把结果写进 0x2001F000 供 SWD 读，加 -Jump 才真跳。
+ * 构建与产物：
+ *   .\scripts\build.ps1 -Slot s0   ->  build\boot-s0.bin（首 8 字节 = MSP + Reset）
+ *   烧写走 scripts\flash.ps1（-Mode jumper 或 -Mode migrate），写入后由 WRP 冻结。
+ *
+ * 原型形态（JUMPER_PROTO=1，跑 RAM、副本用 S4/S11）只作历史保留，构建链不再产出：
+ * 六种决策场景已在真板验完，正式版已进 S0 冻结。
+ * 真跳由 JUMPER_JUMP 控制：正式版恒为 1（选了副本却不跳就是一块砖）。
  *
  * 依赖：无。不用 HAL、不用 boot 的 bsl 层，全部裸寄存器（HSI 16 MHz 直跑）。
  */
@@ -20,10 +21,10 @@
 
 /* ------------------------------------------------------------ 编译开关 */
 #ifndef JUMPER_PROTO
-#define JUMPER_PROTO   1        /* 1 = 原型（S4/S11 + 串口命令），0 = 正式（S1-S3/S4） */
+#define JUMPER_PROTO   0        /* 0 = 正式（S1-S3/S4）；1 = 原型（S4/S11，历史保留） */
 #endif
 #ifndef JUMPER_JUMP
-#define JUMPER_JUMP    0        /* 1 = 决策后真跳，0 = 只打印 */
+#define JUMPER_JUMP    1        /* 1 = 决策后真跳，0 = 只打印 */
 #endif
 
 #if JUMPER_PROTO

@@ -3,6 +3,7 @@
 #   .\scripts\build.ps1                 # 两份副本都出：boot-a.bin（48 KB 位）+ boot-b.bin（64 KB 位）
 #   .\scripts\build.ps1 -Slot a         # 只出副本 A
 #   .\scripts\build.ps1 -Slot b         # 只出副本 B
+#   .\scripts\build.ps1 -Slot s0        # 只出 S0 跳板（0x08000000 + 16 KB）
 #
 # 为什么要两份镜像：副本 A 在 0x08004080、副本 B 在 0x08010080，向量表和字面池里
 # 全是绝对地址，同一份源码必须按各自的基址链接两遍——和 runtime 的 A/B 槽同理。
@@ -12,9 +13,9 @@
 #   USART1 PA9/PA10   控制台/日志，只出日志、只收命令，不搬升级数据
 #   USART3 PC10/PC11  升级数据口，YMODEM 整包 / SD 预置包走这里
 #
-# 产物：build\boot-{a,b}.{elf,bin,hex,map}
+# 产物：build\boot-{a,b,s0}.{elf,bin,hex,map}
 param(
-    [ValidateSet('a', 'b', 'both')][string]$Slot = 'both'
+    [ValidateSet('a', 'b', 'both', 's0')][string]$Slot = 'both'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -126,6 +127,59 @@ function Build-Copy([string]$copy) {
 $built = @{}
 if ($Slot -in @('a', 'both')) { $built['a'] = Build-Copy 'a' }
 if ($Slot -in @('b', 'both')) { $built['b'] = Build-Copy 'b' }
+
+# ---- S0（0x08000000 + 16 KB）：跳板 ----------------------------------------
+# 跳板是启动链的第一段，它的全部价值在于"boot 坏掉时它还能跑"，因此：
+#   - 不 include boot 的任何一个头/源（bsl/fml/apl 一行都不用），串口、EEPROM、CRC
+#     全部裸寄存器重写；源码在 project\s0\main.c，单独编译、单独链接；
+#   - 产物是 boot 的 bin 之一：build\boot-s0.bin（首 8 字节 = MSP + Reset）。
+# 默认 -Slot both 只出 a/b，S0 只在 -Slot s0 时构建（S0 写入后由 WRP 冻结，平时不动）。
+function Build-S0 {
+    $src = Join-Path $BootRoot 'project\s0\main.c'
+    $ld  = Join-Path $BootRoot 'project\s0\stm32f429_s0.ld'
+    $elf = Join-Path $BuildDir 'boot-s0.elf'
+    $bin = Join-Path $BuildDir 'boot-s0.bin'
+    $map = Join-Path $BuildDir 'boot-s0.map'
+
+    $s0Cflags = @(
+        '-mcpu=cortex-m4', '-mthumb', '-mfloat-abi=soft'
+        '-std=c11', '-Os', '-g3', '-Wall', '-Wextra', '-Werror'
+        '-ffreestanding', '-fno-builtin', '-fno-common'
+        '-ffunction-sections', '-fdata-sections'
+        # main.c 的默认是正式形态；这里再显式钉一次，避免有人改了头注释就编出原型
+        '-DJUMPER_PROTO=0', '-DJUMPER_JUMP=1'
+    )
+    $s0LdFlags = @(
+        '-nostdlib', '-nostartfiles', '-Wl,--gc-sections', '-Wl,--no-warn-rwx-segments'
+    )
+
+    Write-Host "[build] compiling S0 (jumper) ..." -ForegroundColor Cyan
+    & $Gcc @s0Cflags $src @s0LdFlags "-T$ld" "-Wl,-Map=$map" -lgcc -o $elf
+    if ($LASTEXITCODE -ne 0) { throw "编译失败（S0, exit $LASTEXITCODE）" }
+
+    & $Objcopy -O binary $elf $bin
+    & $Size $elf | Out-Host
+
+    # 复位时 CPU 从 0x08000000 取 MSP、+4 取 Reset；缺向量表就是一块砖，这里硬拦。
+    $b = [IO.File]::ReadAllBytes($bin)
+    $msp   = [BitConverter]::ToUInt32($b, 0)
+    $reset = [BitConverter]::ToUInt32($b, 4)
+    if (($msp -lt 0x20000000) -or ($msp -gt 0x20020000)) {
+        throw ("S0 首字 0x{0:X8} 不是 SRAM 栈顶——向量表没放进来（检查 .isr_vector 段与 g_isr_vector）" -f $msp)
+    }
+    if (($reset -lt 0x08000000) -or ($reset -ge 0x08004000) -or (($reset -band 1) -eq 0)) {
+        throw ("S0 Reset 0x{0:X8} 不在 S0 内或不是 Thumb 地址" -f $reset)
+    }
+    Write-Host ("[build] boot-s0.bin = {0} bytes（S0 16 KB 的 {1:P1}），向量表 ok: MSP=0x{2:X8} Reset=0x{3:X8}" -f `
+            $b.Length, ($b.Length / 16KB), $msp, $reset) -ForegroundColor Green
+}
+
+if ($Slot -eq 's0') {
+    Build-S0
+    Write-Host "[build] ok -> $BuildDir\boot-s0.elf" -ForegroundColor Green
+    return
+}
+
 Write-Host "[build] ok -> $BuildDir\boot-{a,b}.elf" -ForegroundColor Green
 
 # 升级包与 boot.bin 的一致性检查（两种失败各有不同的后果）：

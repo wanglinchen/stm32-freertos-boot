@@ -175,7 +175,7 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 
 ## 5. 启动流程
 
-1. **跳板**（`0x08000000`，独立工程 `boot/jumper/`）：读 EEPROM boot 槽记录 → 探两份副本
+1. **跳板**（`0x08000000`，源码 `boot/project/s0/`，与 boot 分开编译）：读 EEPROM boot 槽记录 → 探两份副本
    （magic / hdr_ver / size / CRC32 / 签名 / 向量） → 选目标（记录优先、版本兜底、btry 三次回退、
    目标坏则改投）→ `btry+1` 落盘 → 跳进去。两份都不可用则停机（蓝灯 4 Hz + USART1 打印原因）。
 2. `bsl_board_init()`：HSI 16 MHz、APB1/APB2 不分频；SysTick 1 ms；LED、蜂鸣器、EEPROM、串口 115200。
@@ -806,11 +806,8 @@ cd ..\boot
 .\scripts\pack.ps1 -Slot b      # B 槽包：默认取 runtime-b.bin    -> update-b.bin
 .\scripts\pack.ps1 -Target boot -Slot a -Ver 13   # boot 副本 A 包 -> boot_update_a.bin
 .\scripts\pack.ps1 -Target boot -Slot b -Ver 13   # boot 副本 B 包 -> boot_update_b.bin
-# 跳板：原型形态（RAM，给 proto.ps1）= jumper-ram.bin；正式形态（进 S0）= jumper.bin
-cd jumper
-.\build.ps1                                          # -> build\jumper-ram.bin（原型）
-.\build.ps1 -Real                                    # -> build\jumper.bin（带向量表，可烧 S0）
-cd ..
+# 跳板（S0）：源码在 project\s0\，由 boot 的构建脚本统一产出 -> boot-s0.bin
+.\scripts\build.ps1 -Slot s0                         # -> build\boot-s0.bin（带向量表，可烧 S0）
 .\scripts\flash.ps1 -Mode migrate -DryRun             # v1.11 -> v1.12 一次性迁移，先看命令
 .\scripts\flash.ps1 -Mode migrate                     # 副本 B -> 跳板 -> 副本 A（不动 app 槽）
 .\scripts\flash.ps1 -Mode all                         # 全片擦除 + 跳板 + 副本 A + B 槽镜像
@@ -839,16 +836,15 @@ cd ..
 两份 payload 来自同一份源码、按两个基址各链一遍（`stm32f429_boot.ld` / `_b.ld`），
 所以 `boot-a.bin` 与 `boot-b.bin` 尺寸相同（当前 29812 B）但内容不同。
 
-跳板同理有两个产物，但**不能混用**：
+跳板的产物（S0 只是启动链的第一段，单独链接在 `0x08000000`，不与副本共用镜像）：
 
 | 产物 | 构建命令 | 首 8 字节 | 用途 |
 |---|---|---|---|
-| `build\jumper.bin` | `jumper\build.ps1 -Real` | `00 00 02 20` + Reset | `flash.ps1` 烧到 S0，复位后 CPU 直接从这张表取 MSP |
-| `build\jumper-ram.bin` | `jumper\build.ps1` | 首字是 `reset_handler` 的指令 | 只给 `proto.ps1` 用：OpenOCD 灌进 SRAM 后指定 PC |
+| `build\boot-s0.bin` | `scripts\build.ps1 -Slot s0` | `00 00 02 20` + Reset | `flash.ps1` 烧到 S0，复位后 CPU 直接从这张表取 MSP |
 
-正式版必须有向量表（`main.c` 的 `g_isr_vector`，`.isr_vector` 段固定在 `0x08000000`），
-否则复位时 CPU 会把代码字节当栈顶，芯片永远起不来。`build.ps1 -Real` 收尾自检这一点，
-`flash.ps1` 的 `Assert-Jumper` 也会再拦一次（报错会提示"先跑 `-Real`"）。
+S0 必须有向量表（`main.c` 的 `g_isr_vector`，`.isr_vector` 段固定在 `0x08000000`），
+否则复位时 CPU 会把代码字节当栈顶，芯片永远起不来。`build.ps1 -Slot s0` 收尾自检这一点，
+`flash.ps1` 的 `Assert-Jumper` 也会再拦一次。
 
 - `build.ps1` 链接成功后自动比对 `boot_update_a.bin` / `_b.bin` 的包头与对应 `boot-{a,b}.bin`：
   - 包头 `crc32` 与包内 payload 实测不符 → **ERROR 包自身损坏**；

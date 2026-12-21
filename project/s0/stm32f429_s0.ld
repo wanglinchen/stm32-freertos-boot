@@ -1,7 +1,7 @@
 /*
- * 跳板正式版链接脚本（进 S0：0x08000000 + 16 KB）。
+ * 跳板（S0）链接脚本：0x08000000 + 16 KB。
  *
- * 本形态由 `build.ps1 -Real` 产出 jumper.bin（首 8 字节 = MSP + Reset），
+ * 由 scripts\build.ps1 -Slot s0 产出 build\boot-s0.bin（首 8 字节 = MSP + Reset），
  * 向量表来自 main.c 的 g_isr_vector（`.isr_vector` 段固定在最前）。
  * 烧写走 scripts/flash.ps1（-Mode jumper 或 -Mode migrate），不要手点 hex。
  *
