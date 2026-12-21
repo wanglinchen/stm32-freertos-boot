@@ -40,6 +40,8 @@ cd D:\Users\Local\stm32-freertos\boot\jumper
 
 串口固定 USART1 = `COM6`（115200），跳板起来先等 3 s 命令，超时自己决策。
 
+产物统一落在 `boot\build\`（`jumper.bin` / `jumper-ram.bin` 与各自的 `.elf`/`.map`），本目录下不建 `build` 子目录。
+
 ## 原型专用命令
 
 上电后 3 s 内可以从 USART1 发：

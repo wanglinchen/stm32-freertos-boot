@@ -48,7 +48,7 @@ if ($Mode -eq 'boot') {
            "只烧副本用 -Mode boota / bootb，首次迁移用 -Mode migrate。")
 }
 
-if (-not $JumperBin) { $JumperBin = Join-Path $BootRoot 'jumper\build\jumper.bin' }
+if (-not $JumperBin) { $JumperBin = Join-Path $BootRoot 'build\jumper.bin' }
 # 副本 A 的包叫 boot_update_a.bin、副本 B 的叫 boot_update_b.bin（pack.ps1 -Slot a|b）。
 if (-not $BootPkg) {
     $bootLeaf = if ($Mode -eq 'bootb') { 'boot_update_b.bin' } else { 'boot_update_a.bin' }

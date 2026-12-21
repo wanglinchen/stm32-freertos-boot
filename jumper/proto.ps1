@@ -22,7 +22,8 @@ $ErrorActionPreference = 'Stop'
 
 $JumperRoot = $PSScriptRoot
 $BootRoot   = Split-Path -Parent $JumperRoot
-$BuildDir   = Join-Path $JumperRoot 'build'
+# 与 build.ps1 一致：产物统一落 boot\build\
+$BuildDir   = Join-Path $BootRoot 'build'
 $OpenOcd    = 'D:\ExPrograms\DevelopTool\Openocd\bin\openocd.exe'
 $OcdScripts = 'D:/ExPrograms/DevelopTool/Openocd/openocd/scripts'
 

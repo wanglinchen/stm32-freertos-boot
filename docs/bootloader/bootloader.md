@@ -843,8 +843,8 @@ cd ..
 
 | 产物 | 构建命令 | 首 8 字节 | 用途 |
 |---|---|---|---|
-| `jumper\build\jumper.bin` | `jumper\build.ps1 -Real` | `00 00 02 20` + Reset | `flash.ps1` 烧到 S0，复位后 CPU 直接从这张表取 MSP |
-| `jumper\build\jumper-ram.bin` | `jumper\build.ps1` | 首字是 `reset_handler` 的指令 | 只给 `proto.ps1` 用：OpenOCD 灌进 SRAM 后指定 PC |
+| `build\jumper.bin` | `jumper\build.ps1 -Real` | `00 00 02 20` + Reset | `flash.ps1` 烧到 S0，复位后 CPU 直接从这张表取 MSP |
+| `build\jumper-ram.bin` | `jumper\build.ps1` | 首字是 `reset_handler` 的指令 | 只给 `proto.ps1` 用：OpenOCD 灌进 SRAM 后指定 PC |
 
 正式版必须有向量表（`main.c` 的 `g_isr_vector`，`.isr_vector` 段固定在 `0x08000000`），
 否则复位时 CPU 会把代码字节当栈顶，芯片永远起不来。`build.ps1 -Real` 收尾自检这一点，

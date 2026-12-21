@@ -19,7 +19,9 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $JumperRoot = $PSScriptRoot
-$BuildDir   = Join-Path $JumperRoot 'build'
+$BootRoot   = Split-Path -Parent $JumperRoot
+# 产物统一落 boot\build\，不在 jumper\ 下另建 build 子目录
+$BuildDir   = Join-Path $BootRoot 'build'
 $Toolchain  = 'D:\ExPrograms\DevelopTool\gcc-arm\bin'
 
 function Resolve-Tool([string]$name) {
