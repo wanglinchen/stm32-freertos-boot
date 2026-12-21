@@ -53,7 +53,7 @@ if ($Target -eq 'boot') {
 }
 
 if (-not $Bin) {
-    $Bin = Join-Path $BootRoot "..\runtime\out\userdebug\objects\target\bin\$($Info.Bin)"
+    $Bin = Join-Path $BootRoot "..\runtime\build\userdebug\objects\target\bin\$($Info.Bin)"
     if (-not (Test-Path $Bin)) {
         throw "默认输入不存在：$Bin（先跑 runtime\scripts\build.ps1 -Slot $Slot，或用 -Bin 指定）"
     }
