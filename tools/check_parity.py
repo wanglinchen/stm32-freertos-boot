@@ -215,12 +215,12 @@ def main(argv):
             bad += 1
 
     # 链接地址必须和头文件的分区一致。
-    # 三份镜像（副本 A / 副本 B / S0 跳板）共用 project/stm32f429.ld，脚本里只有
+    # 三份镜像（副本 A / 副本 B / S0 跳板）共用 hal/stm32f429.ld，脚本里只有
     # __FLASH_ORIGIN / __FLASH_LEN 两个符号、没有默认值，具体数值由
     # scripts/build.ps1 的 --defsym 传进去，所以这里核的是 build.ps1。
     # 这一条最容易漏：改了 fml_image.h 忘了改 build.ps1，产物会链到上一版的地址，
     # 编译照样成功、烧进去才发现向量跑到别的副本里。
-    lds = boot / "boot" / "project" / "stm32f429.ld"
+    lds = boot / "boot" / "hal" / "stm32f429.ld"
     build_ps1 = boot / "boot" / "scripts" / "build.ps1"
 
     def _ps_size(expr):
@@ -232,12 +232,12 @@ def main(argv):
             return None
 
     if not lds.is_file():
-        print("[FAIL] 缺少共用链接脚本 project/stm32f429.ld")
+        print("[FAIL] 缺少共用链接脚本 hal/stm32f429.ld")
         bad += 1
     else:
         lt = lds.read_text(encoding="utf-8", errors="replace")
         if not re.search(r"ORIGIN\s*=\s*__FLASH_ORIGIN\s*,\s*LENGTH\s*=\s*__FLASH_LEN", lt):
-            print("[FAIL] project/stm32f429.ld 的 FLASH 不是 ORIGIN=__FLASH_ORIGIN / LENGTH=__FLASH_LEN")
+            print("[FAIL] hal/stm32f429.ld 的 FLASH 不是 ORIGIN=__FLASH_ORIGIN / LENGTH=__FLASH_LEN")
             bad += 1
 
     if not build_ps1.is_file():

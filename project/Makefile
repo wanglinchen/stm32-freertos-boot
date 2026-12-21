@@ -3,7 +3,7 @@
 
 TARGET   := boot
 BUILD    := build
-LDSCRIPT := project/stm32f429.ld
+LDSCRIPT := hal/stm32f429.ld
 # 共用链接脚本：地址/长度靠 --defsym 传，这里编副本 A（48 KB 位）。
 # 副本 B、S0 请用 scripts/build.ps1（-Slot b / s0），这里只保留 A 这一路。
 LDMEM    := -Wl,--defsym,__FLASH_ORIGIN=0x08004080 -Wl,--defsym,__FLASH_LEN=49024
@@ -16,9 +16,9 @@ SRCS := apl/boot_main.c apl/boot_cli.c apl/boot_ind.c apl/boot_log.c \
         fml/fml_recov.c \
         fml/fml_sha256.c fml/fml_sign.c fml/fml_floor.c fml/fml_bootota.c fml/fml_bootslot.c \
         fml/fml_sdupdate.c fml/fml_fat32.c \
-        project/startup_stm32f429xx.s
+        hal/startup_stm32f429xx.s
 
-INCLUDES := -Iapl -Ibsl -Ifml -Iproject
+INCLUDES := -Iapl -Ibsl -Ifml -Ihal
 
 # 升级口：1 = USART1(PA9/PA10)，3 = USART3(PC10/PC11)
 UART     ?= 1

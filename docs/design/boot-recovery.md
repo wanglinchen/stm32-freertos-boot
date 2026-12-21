@@ -283,9 +283,9 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
 | --- | --- | --- |
 | `boot/fml/fml_image.h` | 新增 `FML_JUMPER_BASE/SIZE`、`FML_BOOT_A_BASE/SIZE/SECTOR_*`、`FML_BOOT_B_*`；删 `FML_BOOT_STAGE_*` 与 `FML_BOOT_RUN_*` | 已做 |
 | `boot/fml/fml_bootslot.h/.c` | 新增：boot 槽记录双副本，骨架抄 `fml_meta.c` | 已做 |
-| `boot/apl/main.c` + `boot/project/stm32f429.ld` | `apl/main.c`（跳板全部代码，不 include boot 任何头，不在 build.ps1 的 `$Sources` 里）/ `project/stm32f429.ld`（ORIGIN `0x08000000`，LENGTH 16K，`.isr_vector` 在最前）；构建入口在 `boot/scripts/build.ps1 -Slot s0`，产物 `build/boot-s0.bin` | 已做（`g_isr_vector` 提供 16 项向量表，构建自带 MSP/Reset 自检） |
+| `boot/apl/main.c` + `boot/hal/stm32f429.ld` | `apl/main.c`（跳板全部代码，不 include boot 任何头，不在 build.ps1 的 `$Sources` 里）/ `hal/stm32f429.ld`（ORIGIN `0x08000000`，LENGTH 16K，`.isr_vector` 在最前）；构建入口在 `boot/scripts/build.ps1 -Slot s0`，产物 `build/boot-s0.bin` | 已做（`g_isr_vector` 提供 16 项向量表，构建自带 MSP/Reset 自检） |
 | `boot/fml/fml_bootota.c` | `receive` 目标改非活动副本；删 `boot_guard` 与 `copy_ram`、pending 三件套 | 已做 |
-| `boot/project/stm32f429.ld`（`-Slot a`） | `--defsym` 的 ORIGIN `0x08004080`（不是 `0x08004000`，前面 128 B 是副本头），LENGTH 48K−128 | 已做 |
+| `boot/hal/stm32f429.ld`（`-Slot a`） | `--defsym` 的 ORIGIN `0x08004080`（不是 `0x08004000`，前面 128 B 是副本头），LENGTH 48K−128 | 已做 |
 | 同上（`-Slot b`） | 不再单独成文件：与 A 只差 `--defsym` 的 ORIGIN `0x08010080` / LENGTH 64K−128 | 已做 |
 | `boot/apl/`（CLI） | `bootinfo` 显示两份副本 + 记录；`bootup` 写非活动副本；`bootpend` 删除；`bootclear` 改为清 boot 槽记录 | 已做 |
 | `boot/apl/boot_main.c` | `boot_guard` 调用点改为 `fml_bootslot_clear_btry()` | 已做 |

@@ -70,7 +70,7 @@ $Sources = @(
     'fml\fml_bootslot.c'
     'fml\fml_sdupdate.c'
     'fml\fml_fat32.c'
-    'project\startup_stm32f429xx.s'
+    'hal\startup_stm32f429xx.s'
 ) | ForEach-Object { Join-Path $BootRoot $_ }
 
 $Cflags = @(
@@ -80,7 +80,7 @@ $Cflags = @(
     "-I$(Join-Path $BootRoot 'apl')"
     "-I$(Join-Path $BootRoot 'bsl')"
     "-I$(Join-Path $BootRoot 'fml')"
-    "-I$(Join-Path $BootRoot 'project')"
+    "-I$(Join-Path $BootRoot 'hal')"
 )
 
 $LdFlags = @(
@@ -92,9 +92,9 @@ $LdFlags = @(
 
 # 每个副本一个链接脚本、一个大小上限、一组产物名。
 # 上限就是 fml_image.h 里声明的副本大小减 128 B 镜像头，超了 boot 就装不进自己的副本。
-# 三份镜像共用 project\stm32f429.ld，地址与长度由 --defsym 传进去（不带默认值，
+# 三份镜像共用 hal\stm32f429.ld，地址与长度由 --defsym 传进去（不带默认值，
 # 漏传会直接链失败，不会静默放错地址）。
-$LdScript = 'project\stm32f429.ld'
+$LdScript = 'hal\stm32f429.ld'
 $CopyDef = @{
     a = @{ Max = (48KB - 128); Base = 0x08004000; Origin = 0x08004080; Len = (48KB - 128); Name = 'A（S1-S3, 48 KB）' }
     b = @{ Max = (64KB - 128); Base = 0x08010000; Origin = 0x08010080; Len = (64KB - 128); Name = 'B（S4, 64 KB）' }
