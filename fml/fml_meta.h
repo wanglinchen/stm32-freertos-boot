@@ -21,7 +21,9 @@
 #define FML_META_COPY0      0x00U
 #define FML_META_COPY1      0x80U
 #define FML_META_REC_SIZE   12U
+#ifndef FML_TRY_MAX
 #define FML_TRY_MAX         3U             /* 同一槽允许的连续启动尝试次数 */
+#endif
 
 typedef struct {
     uint8_t  slot;      /* 生效槽：0 = A，1 = B */

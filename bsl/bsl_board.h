@@ -25,7 +25,9 @@
 #define BSL_LED_BLUE_PIN    12U
 
 /* 0 = 低电平点亮（共阳/灌电流接法），1 = 高电平点亮 */
+#ifndef BSL_LED_ACTIVE_HIGH
 #define BSL_LED_ACTIVE_HIGH 0
+#endif
 
 /* --------------------------------------------------------------- 蜂鸣器
  * 实际硬件（参考工程 DTB `brd,gpio-beep`：gpios = <&gpioi 11 0>）：
@@ -36,7 +38,9 @@
  */
 #define BSL_BUZZER_GPIO     GPIOI
 #define BSL_BUZZER_PIN      11U
+#ifndef BSL_BUZZER_ACTIVE_HIGH
 #define BSL_BUZZER_ACTIVE_HIGH 1
+#endif
 
 /* REQ-LED-001：每秒 1 声、每声 100 ms（时长取短是唯一的"小声"手段） */
 #define BSL_BUZZER_PERIOD_MS 1000U
@@ -61,14 +65,18 @@
 #define BSL_LOG_TX_PIN      9U
 #define BSL_LOG_RX_PIN      10U
 #define BSL_LOG_AF          7U
+#ifndef BSL_LOG_BAUD
 #define BSL_LOG_BAUD        115200U
+#endif
 
 #define BSL_UP_USART        USART3
 #define BSL_UP_GPIO         GPIOC
 #define BSL_UP_TX_PIN       10U
 #define BSL_UP_RX_PIN       11U
 #define BSL_UP_AF           7U
+#ifndef BSL_UP_BAUD
 #define BSL_UP_BAUD         115200U
+#endif
 
 /** 系统主频：HSI 16 MHz，不依赖外部晶振。 */
 #define BSL_SYSCLK_HZ       16000000UL

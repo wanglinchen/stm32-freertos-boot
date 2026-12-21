@@ -794,6 +794,33 @@ A/B 槽逐槽验签与 CRC、选槽、跳转、runtime 侧 `VTOR` 重设、FreeR
 
 ## 9. 构建与烧录
 
+编译期可调的宏全在 `project\boot_defconfig`（一行一条 `NAME=VALUE`），`build.ps1` 读它转成
+`-D` 传给编译器，头文件里对应项都写成 `#ifndef` 默认值 —— 所以改配置只改这一个文件，
+不用翻 bsl/fml 的头文件。`build.ps1` 对配置做三项硬校验：格式不对、宏名不在白名单（拼错）、
+缺任何一条已知宏，都直接报错停下（缺项等于让默认值偷偷生效，比报错更危险）。
+
+| 宏 | 现值 | 含义 |
+|---|---|---|
+| `BSL_LED_ACTIVE_HIGH` | 0 | LED 极性：0 低电平点亮（共阳）/ 1 高电平点亮 |
+| `BSL_BUZZER_ACTIVE_HIGH` | 1 | 蜂鸣器极性：1 = 高电平鸣叫（PI11 经 SS8050） |
+| `BSL_LOG_BAUD` | 115200 | 控制台/日志口 USART1 波特率（PC 侧 COM6） |
+| `BSL_UP_BAUD` | 115200 | 升级数据口 USART3 波特率（PC 侧 COM5） |
+| `BSL_BUZZER_ALARM_MAX_MS` | 30000 | 故障报警最长鸣叫（ms），只允许往下调 |
+| `FML_TRY_MAX` | 3 | 同一槽允许的连续启动尝试次数，超了切另一槽 |
+| `FML_RECOV_MAX` | 5 | 连续进恢复模式上限，到了不再自动复位 |
+| `FML_YMD_DATA_MAX` | 1024 | YMODEM 数据段长度（1K 包） |
+| `FML_YMD_RETRY_MAX` | 10 | YMODEM 单块重传上限 |
+| `FML_SD_PKG_LBA` | 1024 | SD 卡升级包裸块起始 LBA（512 B/块，须与 `sdcard.ps1` 同步） |
+| `FML_SIGN_REQUIRE` | 1 | 必须验 HMAC-SHA256 签名；置 0 仅限产线调试 |
+
+不在这个文件里的：`JUMPER_PROTO` / `JUMPER_JUMP`（跳板形态，由 `-Slot s0` 分支钉死）、
+分区基址与长度（真源 `fml\fml_image.h`，`--defsym` 传入，`check_parity.py` 交叉核对）、
+串口分工（板上接线固定）。
+
+改变默认值的后果要自己算：`FML_TRY_MAX` 与 `FML_RECOV_MAX` 影响自动恢复节奏，
+`FML_SIGN_REQUIRE=0` 等于放弃"包被篡改 / boot 刷错源"的防线（`pack.ps1` 仍在签名）。
+`build.ps1` 每次会把生效的 11 项打印在第二行，先看那行再上板。
+
 ```powershell
 cd boot
 .\scripts\build.ps1                                   # -> build\boot-a.bin / boot-b.bin（两份副本）

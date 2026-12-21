@@ -17,7 +17,9 @@
  * v1.9 明确约束：蜂鸣器任何情况下都不得长鸣。故障态只能"滴滴滴"一段时间，
  * 之后必须静音（红灯常亮 + 串口横幅继续指示），避免把人吵到拔电源。
  */
+#ifndef BSL_BUZZER_ALARM_MAX_MS
 #define BSL_BUZZER_ALARM_MAX_MS  30000U
+#endif
 
 /** 把蜂鸣器引脚配成输出并静音，同时初始化载波时基。由 bsl_board_init() 调用。 */
 void bsl_buzzer_init(void);

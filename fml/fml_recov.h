@@ -30,7 +30,9 @@
 #define FML_RECOV_ADDR    0xA0U
 #define FML_RECOV_REC_SIZE 16U
 #define FML_RECOV_CRC_SPAN 12U
+#ifndef FML_RECOV_MAX
 #define FML_RECOV_MAX     5U             /* 连续 6 次进恢复模式后停止自动复位 */
+#endif
 
 typedef struct {
     uint32_t magic;

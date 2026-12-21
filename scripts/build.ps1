@@ -73,6 +73,56 @@ $Sources = @(
     'hal\startup_stm32f429xx.s'
 ) | ForEach-Object { Join-Path $BootRoot $_ }
 
+# ---- 功能宏配置：project\boot_defconfig -----------------------------------
+# 所有编译期可调的宏集中在那一个文件里（NAME=VALUE，一行一条），这里读出来
+# 转成 -D。对应头文件都写成 `#ifndef 默认值`，所以 defconfig 是唯一入口。
+# 校验三件事，任何一条不合规直接停：格式不对、宏名不在白名单（拼错）、缺项。
+$DefconfigPath = Join-Path $BootRoot 'project\boot_defconfig'
+$DefconfigKeys = [ordered]@{
+    BSL_LED_ACTIVE_HIGH        = 'LED 极性：0 低电平点亮 / 1 高电平点亮'
+    BSL_BUZZER_ACTIVE_HIGH     = '蜂鸣器极性：1 = 高电平鸣叫'
+    BSL_LOG_BAUD               = '控制台/日志口（USART1）波特率'
+    BSL_UP_BAUD                = '升级数据口（USART3）波特率'
+    BSL_BUZZER_ALARM_MAX_MS    = '故障报警最长鸣叫时间（ms），不得长鸣'
+    FML_TRY_MAX                = '同一槽允许的连续启动尝试次数'
+    FML_RECOV_MAX              = '连续进恢复模式上限，到了不再自动复位'
+    FML_YMD_DATA_MAX           = 'YMODEM 数据段长度（1024 = 1K 包）'
+    FML_YMD_RETRY_MAX          = 'YMODEM 单块重传上限'
+    FML_SD_PKG_LBA             = 'SD 卡升级包裸块起始 LBA（512 B/块）'
+    FML_SIGN_REQUIRE           = '1 = 必须验 HMAC-SHA256 签名'
+}
+
+function Read-Defconfig([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) {
+        throw "缺 $path：功能宏配置是编译必需项（git 里应该有，被删就从仓里恢复）"
+    }
+    $defs = [ordered]@{}
+    $n = 0
+    foreach ($raw in [IO.File]::ReadAllLines($path)) {
+        $n++
+        $line = $raw.Trim()
+        if ($line -eq '' -or $line.StartsWith('#')) { continue }
+        if ($line -notmatch '^([A-Z][A-Z0-9_]*)=(\d+)$') {
+            throw ("boot_defconfig 第 {0} 行格式不对（要 NAME=VALUE，值为非负整数）：{1}" -f $n, $raw.Trim())
+        }
+        $k = $Matches[1]; $v = $Matches[2]
+        if (-not $DefconfigKeys.Contains($k)) {
+            throw ("boot_defconfig 第 {0} 行：未知宏 {1}（拼错了吗？可用的见文件头注释）" -f $n, $k)
+        }
+        if ($defs.Contains($k)) { throw ("boot_defconfig 第 {0} 行：{1} 重复定义" -f $n, $k) }
+        $defs[$k] = $v
+    }
+    foreach ($k in $DefconfigKeys.Keys) {
+        if (-not $defs.Contains($k)) {
+            throw "boot_defconfig 缺 $k（$($DefconfigKeys[$k])）——缺项会让默认值偷偷生效，必须写全"
+        }
+    }
+    return $defs
+}
+
+$FeatureCfg   = Read-Defconfig $DefconfigPath
+$FeatureDefs  = @($FeatureCfg.Keys | ForEach-Object { "-D$_=$($FeatureCfg[$_])" })
+
 $Cflags = @(
     '-mcpu=cortex-m4', '-mthumb', '-mfloat-abi=soft'
     '-std=c11', '-Os', '-g3', '-Wall', '-Wextra'
@@ -81,7 +131,10 @@ $Cflags = @(
     "-I$(Join-Path $BootRoot 'bsl')"
     "-I$(Join-Path $BootRoot 'fml')"
     "-I$(Join-Path $BootRoot 'hal')"
-)
+) + $FeatureDefs
+
+Write-Host ("[build] defconfig: project\boot_defconfig（{0} 项）{1}" -f `
+        $FeatureCfg.Count, (($FeatureCfg.Keys | ForEach-Object { "$_=$($FeatureCfg[$_])" }) -join ' '))
 
 $LdFlags = @(
     '-mcpu=cortex-m4', '-mthumb', '-mfloat-abi=soft'
