@@ -5,7 +5,7 @@
 > 升级途中掉电只能 SWD 恢复的那个窗口也随之消失（见 `bootloader.md` §7）。
 >
 > 已完成：
-> - `boot/project/s0/`：跳板（链在 `0x08000000`，16 KB），六个决策场景真机跑通（§4.4），
+> - `boot/apl/main.c`：跳板（链在 `0x08000000`，16 KB），六个决策场景真机跑通（§4.4），
 >   正式形态 2743 B / 4 KB 预算。
 > - boot 侧代码：`fml_image.h` 新分区宏、`fml_bootslot.c` 记录、`fml_bootota.c` 重写
 >   （删 `copy_ram` / `boot_guard` / pending）、`fml_sdupdate.c`、`bsl_flash.c`、`boot_cli.c`、
@@ -141,7 +141,7 @@ runtime 崩溃与 boot 无关，走 app 侧自己的 `btry`（`fml_meta`），�
 
 ### 4.4 原型验证（已做）
 
-`boot/project/s0/main.c` 是本文 §4.2 决策逻辑的同一份实现，当初先用 RAM 原型验过，三个刻意的减法：
+`boot/apl/main.c` 是本文 §4.2 决策逻辑的同一份实现，当初先用 RAM 原型验过，三个刻意的减法：
 
 | 项 | 正式版 | 原型 |
 | --- | --- | --- |
@@ -168,7 +168,7 @@ runtime 崩溃与 boot 无关，走 app 侧自己的 `btry`（`fml_meta`），�
 - `seq` 在两副本间交替累加、每次 +1，`CRC16` 覆盖前 8 字节，回读校验通过——写法则与 `fml_meta_commit` 一致。
 - 原型跑在 RAM 时，`VTOR` 仍是 boot 的值、`.bss` 由 `reset_handler` 自己清；正式版进 Flash 后这段逻辑不变。
 
-复现（历史）：原型形态已不在构建链里——`project/s0/main.c` 仍保留 `JUMPER_PROTO=1` 分支，
+复现（历史）：原型形态已不在构建链里——`apl/main.c` 仍保留 `JUMPER_PROTO=1` 分支，
 但 `scripts/build.ps1 -Slot s0` 只产正式形态，原 `proto.ps1` 与 RAM 链接脚本已随原型阶段结束删除。
 （当时流程：`build.ps1 -Real` 之外再用 RAM 形态 → `proto.ps1 -Action setup` → `-Action demo` → `-Action clean`。）
 
@@ -283,7 +283,7 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
 | --- | --- | --- |
 | `boot/fml/fml_image.h` | 新增 `FML_JUMPER_BASE/SIZE`、`FML_BOOT_A_BASE/SIZE/SECTOR_*`、`FML_BOOT_B_*`；删 `FML_BOOT_STAGE_*` 与 `FML_BOOT_RUN_*` | 已做 |
 | `boot/fml/fml_bootslot.h/.c` | 新增：boot 槽记录双副本，骨架抄 `fml_meta.c` | 已做 |
-| `boot/project/s0/` | `main.c`（跳板全部代码，不 include boot 任何头）/ `stm32f429_s0.ld`（ORIGIN `0x08000000`，LENGTH 16K，`.isr_vector` 在最前）；构建入口在 `boot/scripts/build.ps1 -Slot s0`，产物 `build/boot-s0.bin` | 已做（`g_isr_vector` 提供 16 项向量表，构建自带 MSP/Reset 自检） |
+| `boot/apl/main.c` + `boot/project/stm32f429_s0.ld` | `apl/main.c`（跳板全部代码，不 include boot 任何头，不在 build.ps1 的 `$Sources` 里）/ `project/stm32f429_s0.ld`（ORIGIN `0x08000000`，LENGTH 16K，`.isr_vector` 在最前）；构建入口在 `boot/scripts/build.ps1 -Slot s0`，产物 `build/boot-s0.bin` | 已做（`g_isr_vector` 提供 16 项向量表，构建自带 MSP/Reset 自检） |
 | `boot/fml/fml_bootota.c` | `receive` 目标改非活动副本；删 `boot_guard` 与 `copy_ram`、pending 三件套 | 已做 |
 | `boot/project/stm32f429_boot.ld` | ORIGIN `0x08004080`（不是 `0x08004000`，前面 128 B 是副本头），LENGTH 48K−128 | 已做 |
 | `boot/project/stm32f429_boot_b.ld` | **新增**：与 A 版只差 ORIGIN `0x08010080` / LENGTH 64K−128 | 已做 |

@@ -175,7 +175,7 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 
 ## 5. 启动流程
 
-1. **跳板**（`0x08000000`，源码 `boot/project/s0/`，与 boot 分开编译）：读 EEPROM boot 槽记录 → 探两份副本
+1. **跳板**（`0x08000000`，源码 `boot/apl/main.c`，与 boot 分开编译）：读 EEPROM boot 槽记录 → 探两份副本
    （magic / hdr_ver / size / CRC32 / 签名 / 向量） → 选目标（记录优先、版本兜底、btry 三次回退、
    目标坏则改投）→ `btry+1` 落盘 → 跳进去。两份都不可用则停机（蓝灯 4 Hz + USART1 打印原因）。
 2. `bsl_board_init()`：HSI 16 MHz、APB1/APB2 不分频；SysTick 1 ms；LED、蜂鸣器、EEPROM、串口 115200。
@@ -806,7 +806,7 @@ cd ..\boot
 .\scripts\pack.ps1 -Slot b      # B 槽包：默认取 runtime-b.bin    -> update-b.bin
 .\scripts\pack.ps1 -Target boot -Slot a -Ver 13   # boot 副本 A 包 -> boot_update_a.bin
 .\scripts\pack.ps1 -Target boot -Slot b -Ver 13   # boot 副本 B 包 -> boot_update_b.bin
-# 跳板（S0）：源码在 project\s0\，由 boot 的构建脚本统一产出 -> boot-s0.bin
+# 跳板（S0）：源码在 apl\main.c，由 boot 的构建脚本统一产出 -> boot-s0.bin
 .\scripts\build.ps1 -Slot s0                         # -> build\boot-s0.bin（带向量表，可烧 S0）
 .\scripts\flash.ps1 -Mode migrate -DryRun             # v1.11 -> v1.12 一次性迁移，先看命令
 .\scripts\flash.ps1 -Mode migrate                     # 副本 B -> 跳板 -> 副本 A（不动 app 槽）

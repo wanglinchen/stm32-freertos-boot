@@ -131,12 +131,13 @@ if ($Slot -in @('b', 'both')) { $built['b'] = Build-Copy 'b' }
 # ---- S0（0x08000000 + 16 KB）：跳板 ----------------------------------------
 # 跳板是启动链的第一段，它的全部价值在于"boot 坏掉时它还能跑"，因此：
 #   - 不 include boot 的任何一个头/源（bsl/fml/apl 一行都不用），串口、EEPROM、CRC
-#     全部裸寄存器重写；源码在 project\s0\main.c，单独编译、单独链接；
+#     全部裸寄存器重写；源码在 apl\main.c，单独编译、单独链接。
+#     注意它虽放在 apl 目录下，却**不在上面 $Sources 列表里**，不会被编进副本 A/B；
 #   - 产物是 boot 的 bin 之一：build\boot-s0.bin（首 8 字节 = MSP + Reset）。
 # 默认 -Slot both 只出 a/b，S0 只在 -Slot s0 时构建（S0 写入后由 WRP 冻结，平时不动）。
 function Build-S0 {
-    $src = Join-Path $BootRoot 'project\s0\main.c'
-    $ld  = Join-Path $BootRoot 'project\s0\stm32f429_s0.ld'
+    $src = Join-Path $BootRoot 'apl\main.c'
+    $ld  = Join-Path $BootRoot 'project\stm32f429_s0.ld'
     $elf = Join-Path $BuildDir 'boot-s0.elf'
     $bin = Join-Path $BuildDir 'boot-s0.bin'
     $map = Join-Path $BuildDir 'boot-s0.map'
