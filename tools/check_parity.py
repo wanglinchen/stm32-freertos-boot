@@ -296,11 +296,56 @@ def main(argv):
             print("[FAIL] mkupdate.py 的 SIG_OFF 与 fml_image_hdr_t 的 sig@32 不一致")
             bad += 1
 
+    # SD 裸块落点：三处必须同一个数
+    #   project/boot_defconfig  <- 真源（build.ps1 转 -D 编进固件，sdcard.ps1 写卡时读它）
+    #   fml/fml_sdupdate.h      <- host 单测不带 -D，用的是头里的 #ifndef 默认值，
+    #                              两者不一致时"单测测的是 1024、固件跑的是别的"，最难查
+    #   scripts/sdcard.ps1      <- 不能再自己留一个默认值（原先是 1024，改 defconfig 后会偷偷错位）
+    defcfg = boot / "boot/project/boot_defconfig"
+    sd_hdr = boot / "boot/fml/fml_sdupdate.h"
+    sd_ps1 = boot / "boot/scripts/sdcard.ps1"
+    cfg_lba = None
+    if not defcfg.is_file():
+        print("[FAIL] 缺少 boot/project/boot_defconfig（功能宏真源）")
+        bad += 1
+    else:
+        m = re.search(r"^FML_SD_PKG_LBA=(\d+)\s*$",
+                      defcfg.read_text(encoding="utf-8", errors="replace"), re.M)
+        if not m:
+            print("[FAIL] boot_defconfig 里没有 FML_SD_PKG_LBA")
+            bad += 1
+        else:
+            cfg_lba = int(m.group(1))
+    if sd_hdr.is_file():
+        hm = re.search(r"#ifndef\s+FML_SD_PKG_LBA\s*\n\s*#define\s+FML_SD_PKG_LBA\s+(\d+)",
+                       sd_hdr.read_text(encoding="utf-8", errors="replace"))
+        if not hm:
+            print("[FAIL] fml_sdupdate.h 的 FML_SD_PKG_LBA 没写成 #ifndef 默认值形式")
+            bad += 1
+        elif cfg_lba is not None and int(hm.group(1)) != cfg_lba:
+            print(f"[FAIL] SD 落点：boot_defconfig={cfg_lba} 与 fml_sdupdate.h 的默认 {hm.group(1)} 不一致"
+                  f"（host 单测会用头里的默认值）")
+            bad += 1
+    else:
+        print("[FAIL] 缺少 fml/fml_sdupdate.h")
+        bad += 1
+    if sd_ps1.is_file():
+        pm = re.search(r"\[int\]\$Lba\s*=\s*(\d+)", sd_ps1.read_text(encoding="utf-8", errors="replace"))
+        if not pm:
+            print("[FAIL] sdcard.ps1 读不出 -Lba 的默认值（应为 0 = 取 defconfig）")
+            bad += 1
+        elif int(pm.group(1)) != 0:
+            print(f"[FAIL] sdcard.ps1 的 -Lba 默认值仍是 {pm.group(1)}，应改为 0 并从 boot_defconfig 读取")
+            bad += 1
+    else:
+        print("[FAIL] 缺少 scripts/sdcard.ps1")
+        bad += 1
+
     if bad:
         print(f"parity: {bad} 项不一致")
         return 1
     print("parity: ok（panic / OTA 元数据 / floor / boot 槽记录布局一致，区域不重叠，"
-          "跳板-bootA-bootB-A槽-B槽 首尾相接，镜像头与打包脚本对齐）")
+          "跳板-bootA-bootB-A槽-B槽 首尾相接，镜像头与打包脚本对齐，SD 落点三处同源）")
     return 0
 
 

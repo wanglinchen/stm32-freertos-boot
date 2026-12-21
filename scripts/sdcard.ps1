@@ -7,7 +7,9 @@
 #
 # 为什么是"裸块"而不是拷文件：
 #   boot 里没有文件系统（预算只剩约 9 KB），它按固定块号直接读卡。
-#   所以包必须落在 LBA 1024（`FML_SD_PKG_LBA`，512 KB 偏移）起的连续块上。
+#   所以包必须落在 `FML_SD_PKG_LBA`（默认 1024 = 512 KB 偏移）起的连续块上。
+#   这个值的真源是 `project\boot_defconfig`：固件编译时就是用该值（build.ps1 转 -D），
+#   本脚本也从同一处读，两边不会各自写一个数。
 #
 # 安全性：
 #   1) 写的是**整个物理磁盘的原始扇区**，写错盘 = 把别的盘前 1 MB 覆盖掉。
@@ -15,11 +17,13 @@
 #   2) 写之前会先解析包头（magic / hdr_ver / size），不是有效包直接拒绝。
 #   3) 写完会回读整段并比对 SHA256，不一致就报错（卡差/读卡器不稳会在这里暴露）。
 #   4) 只覆盖 [LBA, LBA + 包长) 这一段，卡上其余内容不动（不新建分区表、不格式化）。
+#   5) 落点 LBA 不是本脚本的参数自由项：默认取 project\boot_defconfig 的 FML_SD_PKG_LBA，
+#      显式 -Lba 与它不同就直接拒绝（固件只读那一个位置）。
 param(
     [switch]$List,
     [int]$Disk = -1,
     [string]$Bin = '',
-    [int]$Lba = 1024,
+    [int]$Lba = 0,          # 0 = 取 project\boot_defconfig 的 FML_SD_PKG_LBA；显式给值必须与它一致
     [switch]$Yes,
     [switch]$DryRun
 )
@@ -43,6 +47,26 @@ if ($List) {
 }
 
 if ($Disk -lt 0) { Fail '缺少 -Disk（先用 -List 查盘号）' }
+
+# ---- 落点 LBA：与固件同源（project\boot_defconfig）----
+# 固件里读卡用的就是这个常数（build.ps1 把 defconfig 转成 -D 编进去），脚本这边
+# 若自己写一个数，两边迟早不一致：写进去的包躺在固件永远不读的块上，现象是
+# "卡上明明有包，boot 却说没找到"。所以默认直接取，显式 -Lba 只允许与它相同。
+$BootRoot = Split-Path -Parent $PSScriptRoot
+$Defconfig = Join-Path $BootRoot 'project\boot_defconfig'
+if (-not (Test-Path -LiteralPath $Defconfig)) {
+    Fail "缺 $Defconfig：落点 LBA 的真源是它的 FML_SD_PKG_LBA（git 里有，被删就恢复）"
+}
+$cfgLba = $null
+foreach ($raw in [IO.File]::ReadAllLines($Defconfig)) {
+    if ($raw.Trim() -match '^FML_SD_PKG_LBA=(\d+)$') { $cfgLba = [int]$Matches[1] }
+}
+if ($null -eq $cfgLba) { Fail "boot_defconfig 里没有 FML_SD_PKG_LBA" }
+if ($Lba -eq 0) {
+    $Lba = $cfgLba
+} elseif ($Lba -ne $cfgLba) {
+    Fail ("-Lba {0} 与 boot_defconfig 的 FML_SD_PKG_LBA={1} 不一致：固件只从 {1} 起的块读包，写别处它永远找不到。要换落点请改 defconfig 并重编 boot（build.ps1 会校验 11 项齐不齐）" -f $Lba, $cfgLba)
+}
 if ($Lba -lt 1) { Fail "-Lba 必须 >= 1（分区表占 0~2047）" }
 
 # ---- 2) 解析包 ----
@@ -84,7 +108,7 @@ $offset = [int64]$Lba * $BlockSize
 $end = $offset + $needBytes
 Write-Host ("[sdcard] 目标：Disk {0} {1} {2} GB {3}" -f $d.Number, $d.FriendlyName,
     [math]::Round($d.Size / 1GB, 2), $d.PartitionStyle)
-Write-Host ("[sdcard] 写入区间：[{0}, {1}) = LBA {2}，共 {3} 块" -f $offset, $end, $Lba, ($needBytes / $BlockSize))
+Write-Host ("[sdcard] 写入区间：[{0}, {1}) = LBA {2}（boot_defconfig 的 FML_SD_PKG_LBA），共 {3} 块" -f $offset, $end, $Lba, ($needBytes / $BlockSize))
 if ($end -gt $d.Size) { Fail "包比磁盘剩余空间大（需要 $needBytes B，盘只有 $($d.Size - $offset) B 可用）" }
 # 落点不能撞到任何一个分区：撞了就会把 FAT32 的 BPB/目录一起覆盖掉
 foreach ($pt in (Get-Partition -DiskNumber $Disk -ErrorAction SilentlyContinue)) {

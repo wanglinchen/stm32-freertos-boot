@@ -284,7 +284,9 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 不认 exFAT、不进子目录。理由很实际——现场只需要"把包拷进去"，不需要在卡上做文件管理；
 而 exFAT 要多写一套目录项与簇位图，收益只是"大于 32 GB 的卡能直接拷"，不值这个预算。
 
-裸块回退沿用 v1.6 的约定（`boot/fml/fml_sdupdate.h` 的 `FML_SD_PKG_LBA`，默认 **1024**，即 512 KB 偏移）：
+裸块回退沿用 v1.6 的约定（`FML_SD_PKG_LBA`，当前 **1024**，即 512 KB 偏移）。这个值的真源是
+`boot/project/boot_defconfig`：固件编译时由 `build.ps1` 转成 `-D` 编进去，`sdcard.ps1` 写卡时
+也从同一文件读，两边不可能各写一个数；显式 `-Lba` 与它不一致会被脚本当场拒绝（固件只读那一个位置）。
 
 | 偏移 | 内容 |
 | --- | --- |
@@ -810,7 +812,7 @@ A/B 槽逐槽验签与 CRC、选槽、跳转、runtime 侧 `VTOR` 重设、FreeR
 | `FML_RECOV_MAX` | 5 | 连续进恢复模式上限，到了不再自动复位 |
 | `FML_YMD_DATA_MAX` | 1024 | YMODEM 数据段长度（1K 包） |
 | `FML_YMD_RETRY_MAX` | 10 | YMODEM 单块重传上限 |
-| `FML_SD_PKG_LBA` | 1024 | SD 卡升级包裸块起始 LBA（512 B/块，须与 `sdcard.ps1` 同步） |
+| `FML_SD_PKG_LBA` | 1024 | SD 卡升级包裸块起始 LBA（512 B/块）；`sdcard.ps1` 从同一处读，不会各写一个数 |
 | `FML_SIGN_REQUIRE` | 1 | 必须验 HMAC-SHA256 签名；置 0 仅限产线调试 |
 
 不在这个文件里的：`JUMPER_PROTO` / `JUMPER_JUMP`（跳板形态，由 `-Slot s0` 分支钉死）、
@@ -820,6 +822,10 @@ A/B 槽逐槽验签与 CRC、选槽、跳转、runtime 侧 `VTOR` 重设、FreeR
 改变默认值的后果要自己算：`FML_TRY_MAX` 与 `FML_RECOV_MAX` 影响自动恢复节奏，
 `FML_SIGN_REQUIRE=0` 等于放弃"包被篡改 / boot 刷错源"的防线（`pack.ps1` 仍在签名）。
 `build.ps1` 每次会把生效的 11 项打印在第二行，先看那行再上板。
+
+`FML_SD_PKG_LBA` 额外被 `check_parity.py` 卡住：它要求 defconfig 的值、`fml_sdupdate.h` 的
+`#ifndef` 默认值（host 单测用这个）、以及 `sdcard.ps1` 的取值方式（`-Lba` 默认必须为 0，
+即"从 defconfig 读"）三者一致，任一处漂了都退出码 1。
 
 ```powershell
 cd boot
