@@ -3,7 +3,10 @@
 
 TARGET   := boot
 BUILD    := build
-LDSCRIPT := project/stm32f429_boot.ld
+LDSCRIPT := project/stm32f429.ld
+# 共用链接脚本：地址/长度靠 --defsym 传，这里编副本 A（48 KB 位）。
+# 副本 B、S0 请用 scripts/build.ps1（-Slot b / s0），这里只保留 A 这一路。
+LDMEM    := -Wl,--defsym,__FLASH_ORIGIN=0x08004080 -Wl,--defsym,__FLASH_LEN=49024
 
 SRCS := apl/boot_main.c apl/boot_cli.c apl/boot_ind.c apl/boot_log.c \
         apl/boot_update.c apl/boot_recovery.c \
@@ -23,7 +26,7 @@ DEFS     := -DBSL_LOG_UART=$(UART)
 
 CPU      := -mcpu=cortex-m4 -mthumb -mfloat-abi=soft
 CFLAGS   := $(CPU) -std=c11 -O2 -g3 -Wall -Wextra -ffunction-sections -fdata-sections $(DEFS) $(INCLUDES)
-LDFLAGS  := $(CPU) -T$(LDSCRIPT) -nostartfiles -Wl,--gc-sections \
+LDFLAGS  := $(CPU) -T$(LDSCRIPT) $(LDMEM) -nostartfiles -Wl,--gc-sections \
             -Wl,-Map=$(BUILD)/$(TARGET).map -specs=nano.specs -specs=nosys.specs \
             -Wl,--no-warn-rwx-segments
 

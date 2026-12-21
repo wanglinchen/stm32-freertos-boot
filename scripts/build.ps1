@@ -92,20 +92,27 @@ $LdFlags = @(
 
 # 每个副本一个链接脚本、一个大小上限、一组产物名。
 # 上限就是 fml_image.h 里声明的副本大小减 128 B 镜像头，超了 boot 就装不进自己的副本。
+# 三份镜像共用 project\stm32f429.ld，地址与长度由 --defsym 传进去（不带默认值，
+# 漏传会直接链失败，不会静默放错地址）。
+$LdScript = 'project\stm32f429.ld'
 $CopyDef = @{
-    a = @{ Ld = 'project\stm32f429_boot.ld';   Max = (48KB - 128); Base = 0x08004000; Name = 'A（S1-S3, 48 KB）' }
-    b = @{ Ld = 'project\stm32f429_boot_b.ld'; Max = (64KB - 128); Base = 0x08010000; Name = 'B（S4, 64 KB）' }
+    a = @{ Max = (48KB - 128); Base = 0x08004000; Origin = 0x08004080; Len = (48KB - 128); Name = 'A（S1-S3, 48 KB）' }
+    b = @{ Max = (64KB - 128); Base = 0x08010000; Origin = 0x08010080; Len = (64KB - 128); Name = 'B（S4, 64 KB）' }
 }
 
 function Build-Copy([string]$copy) {
     $def  = $CopyDef[$copy]
-    $ld   = Join-Path $BootRoot $def.Ld
+    $ld   = Join-Path $BootRoot $LdScript
     $elf  = Join-Path $BuildDir "boot-$copy.elf"
     $bin  = Join-Path $BuildDir "boot-$copy.bin"
     $map  = Join-Path $BuildDir "boot-$copy.map"
+    $mapArgs = @(
+        "-Wl,--defsym,__FLASH_ORIGIN=0x{0:X8}" -f $def.Origin
+        "-Wl,--defsym,__FLASH_LEN=$($def.Len)"
+    )
 
     Write-Host "[build] compiling $($Sources.Count) sources for copy $copy ..." -ForegroundColor Cyan
-    & $Gcc @Cflags @Sources @LdFlags "-T$ld" "-Wl,-Map=$map" -o $elf
+    & $Gcc @Cflags @Sources @LdFlags @mapArgs "-T$ld" "-Wl,-Map=$map" -o $elf
     if ($LASTEXITCODE -ne 0) { throw "编译失败（copy $copy, exit $LASTEXITCODE）" }
 
     & $Objcopy -O binary $elf $bin
@@ -137,7 +144,7 @@ if ($Slot -in @('b', 'both')) { $built['b'] = Build-Copy 'b' }
 # 默认 -Slot both 只出 a/b，S0 只在 -Slot s0 时构建（S0 写入后由 WRP 冻结，平时不动）。
 function Build-S0 {
     $src = Join-Path $BootRoot 'apl\main.c'
-    $ld  = Join-Path $BootRoot 'project\stm32f429_s0.ld'
+    $ld  = Join-Path $BootRoot $LdScript
     $elf = Join-Path $BuildDir 'boot-s0.elf'
     $bin = Join-Path $BuildDir 'boot-s0.bin'
     $map = Join-Path $BuildDir 'boot-s0.map'
@@ -152,6 +159,9 @@ function Build-S0 {
     )
     $s0LdFlags = @(
         '-nostdlib', '-nostartfiles', '-Wl,--gc-sections', '-Wl,--no-warn-rwx-segments'
+        # 共用 stm32f429.ld，这里钉住 S0 的地址/长度；入口名与 boot 不同，用 -e 覆盖 ENTRY()
+        '-Wl,--defsym,__FLASH_ORIGIN=0x08000000', '-Wl,--defsym,__FLASH_LEN=16384'
+        '-Wl,-e,reset_handler'
     )
 
     Write-Host "[build] compiling S0 (jumper) ..." -ForegroundColor Cyan

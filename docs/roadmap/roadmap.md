@@ -16,7 +16,7 @@
 | RGB 三色灯 + 有源蜂鸣器 | `bsl/bsl_led.c`、`bsl/bsl_buzzer.c` | PH10/11/12 低电平亮；PI11 高电平响 |
 | 镜像校验（magic/版本/长度/MSP/Thumb/Reset 范围/CRC32/**验签**） | `fml/fml_image.c` | `fml_image_strerror()` 统一给失败原因；`check_vec` 支持 boot 包 |
 | **A/B 双槽分区与槽表** | `fml/fml_image.h` | A=384 KB（S5-7）、B=512 KB（S8-11） |
-| **跳板 S0 16 KB + boot 双副本（A 48 KB S1-3 / B 64 KB S4）** | `project/stm32f429_boot.ld`、`_b.ld`、`fml/fml_image.h`、`fml/fml_bootslot.c` | 五段首尾相接、ld 与宏一致由 `check_parity.py` 守 |
+| **跳板 S0 16 KB + boot 双副本（A 48 KB S1-3 / B 64 KB S4）** | `project/stm32f429.ld`（三份镜像共用，地址由 build.ps1 的 `--defsym` 传）、`fml/fml_image.h`、`fml/fml_bootslot.c` | 五段首尾相接、ld 与宏一致由 `check_parity.py` 守 |
 | **选槽 / btry 回滚 / 两槽皆坏进恢复模式** | `apl/boot_main.c` | `btry ≥ 3` 换槽；另一槽也坏则清零原地重试 |
 | **EEPROM 元数据双副本（CRC16 + seq）** | `bsl/bsl_eeprom.c`、`fml/fml_meta.c` | AT24C02 @ I2C1；只覆盖较旧副本，写完回读 |
 | **串口 YMODEM-1K 接收（传整包，直接写目标区）** | `fml/fml_ota.c` | 擦→收→原样写→整体校验（含验签），不再自己造头 |

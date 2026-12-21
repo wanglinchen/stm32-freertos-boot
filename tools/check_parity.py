@@ -214,43 +214,71 @@ def main(argv):
             print(f"[FAIL] 分区：{label} 起始扇区 S{f} 的地址 0x{start:X} 与声明基址 0x{base:X} 不一致")
             bad += 1
 
-    # 链接脚本的 ORIGIN/LENGTH 必须和头文件的分区一致。
-    # 这一条最容易漏：改了 fml_image.h 忘了改 .ld，产物会链接到上一版的地址，
+    # 链接地址必须和头文件的分区一致。
+    # 三份镜像（副本 A / 副本 B / S0 跳板）共用 project/stm32f429.ld，脚本里只有
+    # __FLASH_ORIGIN / __FLASH_LEN 两个符号、没有默认值，具体数值由
+    # scripts/build.ps1 的 --defsym 传进去，所以这里核的是 build.ps1。
+    # 这一条最容易漏：改了 fml_image.h 忘了改 build.ps1，产物会链到上一版的地址，
     # 编译照样成功、烧进去才发现向量跑到别的副本里。
-    def _ld_mem(path):
-        if not path.is_file():
-            return None
-        txt = path.read_text(encoding="utf-8", errors="replace")
-        m = re.search(r"FLASH\s*\(rx\)\s*:\s*ORIGIN\s*=\s*(\S+?)\s*,\s*LENGTH\s*=\s*(.+)$",
-                      txt, re.M)
-        if not m:
-            return None
-        origin = int(m.group(1).rstrip(','), 0)
-        expr = m.group(2).strip()
-        expr = re.sub(r"(\d+)\s*[Kk]", lambda x: str(int(x.group(1)) * 1024), expr)
+    lds = boot / "boot" / "project" / "stm32f429.ld"
+    build_ps1 = boot / "boot" / "scripts" / "build.ps1"
+
+    def _ps_size(expr):
+        e = re.sub(r"(\d+)\s*[Kk][Bb]?", lambda x: str(int(x.group(1)) * 1024), expr)
+        e = re.sub(r"(\d+)\s*[Mm][Bb]?", lambda x: str(int(x.group(1)) * 1024 * 1024), e)
         try:
-            length = int(eval(expr, {"__builtins__": {}}, {}))
+            return int(eval(e, {"__builtins__": {}}, {}))
         except Exception:
             return None
-        return origin, length
 
-    for (label, ldname, base, size) in (
-        ("副本 A", "stm32f429_boot.ld", ba, ba_sz),
-        ("副本 B", "stm32f429_boot_b.ld", bb, bb_sz),
-    ):
-        got = _ld_mem(boot / "boot" / "project" / ldname)
-        if got is None:
-            print(f"[FAIL] 链接脚本 {ldname} 读不出 FLASH ORIGIN/LENGTH")
+    if not lds.is_file():
+        print("[FAIL] 缺少共用链接脚本 project/stm32f429.ld")
+        bad += 1
+    else:
+        lt = lds.read_text(encoding="utf-8", errors="replace")
+        if not re.search(r"ORIGIN\s*=\s*__FLASH_ORIGIN\s*,\s*LENGTH\s*=\s*__FLASH_LEN", lt):
+            print("[FAIL] project/stm32f429.ld 的 FLASH 不是 ORIGIN=__FLASH_ORIGIN / LENGTH=__FLASH_LEN")
             bad += 1
-            continue
-        want_origin = base + hdr_size
-        want_len = size - hdr_size
-        if got[0] != want_origin:
-            print(f"[FAIL] {label}：{ldname} ORIGIN 0x{got[0]:X} 应为 0x{want_origin:X}（基址+128 B 头）")
+
+    if not build_ps1.is_file():
+        print("[FAIL] 缺少 boot/scripts/build.ps1，无法核对链接地址")
+        bad += 1
+    else:
+        bt = build_ps1.read_text(encoding="utf-8", errors="replace")
+        want = {"a": (ba, ba_sz, "副本 A"), "b": (bb, bb_sz, "副本 B")}
+        for key, (base, size, label) in want.items():
+            m = re.search(rf"^\s*{key}\s*=\s*@\{{\s*Max\s*=\s*\([^)]*\)\s*;\s*Base\s*=\s*"
+                          rf"(0x[0-9A-Fa-f]+)\s*;\s*Origin\s*=\s*(0x[0-9A-Fa-f]+)\s*;\s*Len\s*=\s*\(([^)]*)\)",
+                          bt, re.M)
+            if not m:
+                print(f"[FAIL] build.ps1 里读不出{label}的 Base/Origin/Len")
+                bad += 1
+                continue
+            g_base, g_origin, g_len = int(m.group(1), 0), int(m.group(2), 0), _ps_size(m.group(3))
+            want_origin = base + hdr_size
+            want_len = size - hdr_size
+            if g_base != base:
+                print(f"[FAIL] {label}：build.ps1 Base 0x{g_base:X} 应为 0x{base:X}")
+                bad += 1
+            if g_origin != want_origin:
+                print(f"[FAIL] {label}：build.ps1 __FLASH_ORIGIN 0x{g_origin:X} 应为 0x{want_origin:X}（基址+128 B 头）")
+                bad += 1
+            if g_len != want_len:
+                print(f"[FAIL] {label}：build.ps1 __FLASH_LEN 0x{g_len or 0:X} 应为 0x{want_len:X}（副本大小-128 B 头）")
+                bad += 1
+        # S0 跳板：地址就是分区基址，长度就是整段（前面没有镜像头）
+        m = re.search(r"--defsym,__FLASH_ORIGIN=(0x[0-9A-Fa-f]+).*?"
+                      r"--defsym,__FLASH_LEN=(\d+)", bt, re.S)
+        if not m:
+            print("[FAIL] build.ps1 里读不出 S0 的 __FLASH_ORIGIN / __FLASH_LEN")
             bad += 1
-        if got[1] != want_len:
-            print(f"[FAIL] {label}：{ldname} LENGTH 0x{got[1]:X} 应为 0x{want_len:X}（副本大小-128 B 头）")
-            bad += 1
+        else:
+            if int(m.group(1), 0) != jmp:
+                print(f"[FAIL] 跳板：build.ps1 __FLASH_ORIGIN 0x{int(m.group(1), 0):X} 应为 0x{jmp:X}")
+                bad += 1
+            if int(m.group(2)) != jmp_sz:
+                print(f"[FAIL] 跳板：build.ps1 __FLASH_LEN 0x{int(m.group(2)):X} 应为 0x{jmp_sz:X}")
+                bad += 1
 
     # 镜像头结构：magic 头长 128、签名字段偏移与 mkupdate.py 必须一致
     if hdr_size != 128:

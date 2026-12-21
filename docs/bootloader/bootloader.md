@@ -79,14 +79,14 @@ IWDG 只在故障态启动（软件启动后无法关闭）：boot 正常运行�
    且产物从 1 个变 3 个。
 
 `check_parity.py` 守三条几何约束：跳板独占整个 S0、三段首尾相接、
-两个 `.ld` 的 ORIGIN/LENGTH 与 `fml_image.h` 声明一致。
+链接地址（`build.ps1` 的 `--defsym`）与 `fml_image.h` 声明一致，`check_parity.py` 逐项核。
 
 每段前 128 B 是升级包头，payload 紧跟其后——`SCB->VTOR` 要求向量表 128 字节对齐，
 把头放在 payload 之前正好满足。
 
 **槽与镜像不能互换，boot 副本同理**：所有镜像链接基址各不相同
 （`0x08004080` / `0x08010080` / `0x08020080` / `0x08080080`），向量表与字面池里全是绝对地址。
-boot 因此要按两个基址各链一遍（`stm32f429_boot.ld` / `stm32f429_boot_b.ld`），
+boot 因此要按两个基址各链一遍（共用同一份 `stm32f429.ld`，按两个基址各传一组 `--defsym`），
 `pack.ps1 -Target boot -Slot a|b` 出两个包；收包时 boot 会验 Reset 是否落在**目标副本自己的**
 payload 区间内，拿错副本的包当场被拒。
 
@@ -833,7 +833,7 @@ cd ..\boot
 副本区间是 `[128 B 头][payload]`，所以烧副本一律写**整包**（不剥头）；
 剥头只在"要把 payload 单独放到别处"时才需要，v1.12 已经不需要这个动作。
 
-两份 payload 来自同一份源码、按两个基址各链一遍（`stm32f429_boot.ld` / `_b.ld`），
+两份 payload 来自同一份源码、按两个基址各链一遍（共用同一份 `stm32f429.ld`，`--defsym` 传两个基址），
 所以 `boot-a.bin` 与 `boot-b.bin` 尺寸相同（当前 29812 B）但内容不同。
 
 跳板的产物（S0 只是启动链的第一段，单独链接在 `0x08000000`，不与副本共用镜像）：
@@ -865,11 +865,11 @@ python boot\tools\check_parity.py    # 退出码 0=一致；1=差异，会打印
 
 它现在守的东西：区域不重叠、逐段不越 256 B、`CRC_SPAN <= REC_SIZE`、boot 槽记录 8 B 页对齐、
 五段分区首尾相接（跳板 → bootA → bootB → A 槽 → B 槽，B 不越 1 MB）、
-**两个 `.ld` 的 ORIGIN/LENGTH 与 `fml_image.h` 对齐**，
+**`build.ps1` 传给链接脚本的 ORIGIN/LENGTH 与 `fml_image.h` 对齐**，
 以及 `mkupdate.py` 的 `HDR_SIZE`/`SIG_OFF` 与 C 侧 `fml_image_hdr_t` 对齐。
 
-当前 boot 体积（v1.12，`-Os`，两份副本同尺寸）：`text 29284 B / data 16 B / bss 7080 B`，
-`boot-a.bin 29812 B` = 副本 A 容量（49024 B）的 **60.8%**，`boot-b.bin` = 副本 B（65408 B）的 45.6%。
+当前 boot 体积（v1.13，`-Os`，两份副本同尺寸）：`text 30408 B / data 16 B / bss 7096 B`，
+`boot-a.bin 30424 B` = 副本 A 容量（49024 B）的 **62.1%**，`boot-b.bin` = 副本 B（65408 B）的 46.5%。
 比 v1.11 的 28920 B 多 380 B：`fml_sdupdate.c` 的"按包选副本 + 拒绝自身副本"逻辑，
 以及写保护日志的三态分类。
 新增代码没有 `.ramfunc`（搬运器已删）。

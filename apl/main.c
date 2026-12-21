@@ -10,7 +10,7 @@
  * 构建与产物：
  *   .\scripts\build.ps1 -Slot s0   ->  build\boot-s0.bin（首 8 字节 = MSP + Reset）
  *   本文件虽与 boot 源码同在 apl\ 下，但不在 scripts\build.ps1 的 $Sources 列表里，
- *   不参与副本 A/B 的编译；它只由 -Slot s0 单独编译、按 project\stm32f429_s0.ld 链接。
+ *   不参与副本 A/B 的编译；它只由 -Slot s0 单独编译、按 project\stm32f429.ld 链接。
  *   烧写走 scripts\flash.ps1（-Mode jumper 或 -Mode migrate），写入后由 WRP 冻结。
  *
  * 原型形态（JUMPER_PROTO=1，跑 RAM、副本用 S4/S11）只作历史保留，构建链不再产出：

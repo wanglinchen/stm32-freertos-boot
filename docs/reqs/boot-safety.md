@@ -104,7 +104,7 @@ bootloader 是整块板子上**唯一必须永远可用**的那段代码，但�
 | R-SAFE-8 | `boot/apl/boot_recovery.c`（`boot_recovery_enter()`）、`boot/apl/boot_ind.c`、`boot/apl/boot_cli.c`、`boot/bsl/bsl_wdt.c`（故障态超时 6 s） |
 | R-SAFE-9/10 | `boot/fml/fml_floor.c/.h`、`boot/apl/boot_main.c`（`fml_floor_load` 比较）、`boot/apl/boot_cli.c`（`cmd_floor`） |
 | R-SAFE-11 | `boot/fml/fml_sign.c/.h`、`boot/fml/fml_sha256.c/.h`、`boot/fml/fml_sign_key.h`、`boot/fml/fml_image.c`（校验顺序） |
-| R-SAFE-12 | `boot/fml/fml_bootota.c/.h`、`boot/project/stm32f429_boot.ld`（`.ramfunc`）、`boot/project/startup_stm32f429xx.s`（段拷贝） |
+| R-SAFE-12 | `boot/fml/fml_bootota.c/.h`、`boot/project/stm32f429.ld`（`.ramfunc`）、`boot/project/startup_stm32f429xx.s`（段拷贝） |
 | R-SAFE-13 | `boot/fml/fml_sdupdate.c`（复用 `fml_image_check_vec`/`fml_floor`/`bsl_flash`）、`boot/fml/fml_ota.c`（串口同源）、`boot/apl/boot_main.c`
 | R-SAFE-14 | `runtime/apl/main/app_main.c`（`APP_HEALTH_BEATS` 健康窗口 + `bsl_ota_mark_boot_ok()` / `bsl_panic_rec_clear()`）、`runtime/bsl/bsl_ota.c`；`boot/fml/fml_recov.c/.h`（EEPROM 0xA0，`FML_RECOV_MAX 5`）、`boot/apl/boot_recovery.c`（bump + 超限停复位）、`boot/apl/boot_ind.c`（`boot_ind_fault_mute()`）、`boot/apl/boot_main.c`（跳转前 `fml_recov_clear()`） |
 

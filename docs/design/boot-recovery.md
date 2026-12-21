@@ -11,7 +11,7 @@
 >   （删 `copy_ram` / `boot_guard` / pending）、`fml_sdupdate.c`、`bsl_flash.c`、`boot_cli.c`、
 >   `boot_main.c`。
 > - boot 变**两份镜像**：同一源码按 `0x08004080` / `0x08010080` 各链一遍
->   （`stm32f429_boot.ld` / `stm32f429_boot_b.ld`），产 `boot-a.bin` 与 `boot-b.bin`（当前各 29812 B）。
+>   （共用同一份 `stm32f429.ld`，按两个基址各传一组 `--defsym`），产 `boot-a.bin` 与 `boot-b.bin`（当前各 29812 B）。
 >   这是本方案里唯一在原型阶段没暴露出来的必要改动：副本在原位执行，
 >   向量表与字面池全是绝对地址，一份 bin 装不进两个副本。
 > - 脚本：`build.ps1 -Slot a|b`、`pack.ps1 -Target boot -Slot a|b`、
@@ -77,7 +77,7 @@
 boot 副本和 runtime A/B 一样是**带 128 B 头的包**（`mkupdate.py` 格式不变），
 头部 128 B 存在副本基址，payload 从基址 +0x80 开始，所以镜像的链接地址是
 `0x08004080` / `0x08010080`，不是基址。`boot-a.bin` @`0x08004000`、`boot-b.bin` @`0x08010000` 是"写到哪"，
-`stm32f429_boot.ld` 的 ORIGIN 是"链到哪"，两者差 128 B。向量表、字面池全是绝对地址，两份不能互烧。
+链接时传给 `stm32f429.ld` 的 `__FLASH_ORIGIN` 是"链到哪"，两者差 128 B。向量表、字面池全是绝对地址，两份不能互烧。
 
 ## 4. 跳板
 
@@ -283,10 +283,10 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
 | --- | --- | --- |
 | `boot/fml/fml_image.h` | 新增 `FML_JUMPER_BASE/SIZE`、`FML_BOOT_A_BASE/SIZE/SECTOR_*`、`FML_BOOT_B_*`；删 `FML_BOOT_STAGE_*` 与 `FML_BOOT_RUN_*` | 已做 |
 | `boot/fml/fml_bootslot.h/.c` | 新增：boot 槽记录双副本，骨架抄 `fml_meta.c` | 已做 |
-| `boot/apl/main.c` + `boot/project/stm32f429_s0.ld` | `apl/main.c`（跳板全部代码，不 include boot 任何头，不在 build.ps1 的 `$Sources` 里）/ `project/stm32f429_s0.ld`（ORIGIN `0x08000000`，LENGTH 16K，`.isr_vector` 在最前）；构建入口在 `boot/scripts/build.ps1 -Slot s0`，产物 `build/boot-s0.bin` | 已做（`g_isr_vector` 提供 16 项向量表，构建自带 MSP/Reset 自检） |
+| `boot/apl/main.c` + `boot/project/stm32f429.ld` | `apl/main.c`（跳板全部代码，不 include boot 任何头，不在 build.ps1 的 `$Sources` 里）/ `project/stm32f429.ld`（ORIGIN `0x08000000`，LENGTH 16K，`.isr_vector` 在最前）；构建入口在 `boot/scripts/build.ps1 -Slot s0`，产物 `build/boot-s0.bin` | 已做（`g_isr_vector` 提供 16 项向量表，构建自带 MSP/Reset 自检） |
 | `boot/fml/fml_bootota.c` | `receive` 目标改非活动副本；删 `boot_guard` 与 `copy_ram`、pending 三件套 | 已做 |
-| `boot/project/stm32f429_boot.ld` | ORIGIN `0x08004080`（不是 `0x08004000`，前面 128 B 是副本头），LENGTH 48K−128 | 已做 |
-| `boot/project/stm32f429_boot_b.ld` | **新增**：与 A 版只差 ORIGIN `0x08010080` / LENGTH 64K−128 | 已做 |
+| `boot/project/stm32f429.ld`（`-Slot a`） | `--defsym` 的 ORIGIN `0x08004080`（不是 `0x08004000`，前面 128 B 是副本头），LENGTH 48K−128 | 已做 |
+| 同上（`-Slot b`） | 不再单独成文件：与 A 只差 `--defsym` 的 ORIGIN `0x08010080` / LENGTH 64K−128 | 已做 |
 | `boot/apl/`（CLI） | `bootinfo` 显示两份副本 + 记录；`bootup` 写非活动副本；`bootpend` 删除；`bootclear` 改为清 boot 槽记录 | 已做 |
 | `boot/apl/boot_main.c` | `boot_guard` 调用点改为 `fml_bootslot_clear_btry()` | 已做 |
 | `boot/bsl/bsl_flash.c` | 三个 `wrp_*` 合成 `bsl_flash_wrp_boot_region()`（S0-S4 全保护判定） | 已做 |
@@ -306,7 +306,7 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
 静态（已通过，每次构建自动跑）：
 
 - `python boot\tools\check_parity.py`：五段首尾相接、扇区与地址自洽、EEPROM 记录不重叠不越界、
-  boot 槽记录 8 B 页对齐、**两个 .ld 的 ORIGIN/LENGTH 与 `fml_image.h` 一致**。
+  boot 槽记录 8 B 页对齐、**`build.ps1` 传给 `stm32f429.ld` 的 ORIGIN/LENGTH 与 `fml_image.h` 一致**。
 - 链接期：`boot-a.bin ≤ 48 KB−128`、`boot-b.bin ≤ 64 KB−128`（超限由 `build.ps1` 判死）。
 - 产物核对：`boot-a.bin` / `boot-b.bin` 各 29812 B（Reset `0x08009385` / `0x08015385`）；
   `boot_update_a.bin` / `boot_update_b.bin` 各 29940 B，`mkupdate --dump` 验签通过。
