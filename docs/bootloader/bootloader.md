@@ -855,7 +855,7 @@ S0 必须有向量表（`main.c` 的 `g_isr_vector`，`.isr_vector` 段固定在
 标准流程是"`disable` → 烧 → `jumper`（或 `enable`）"。用 `enable`（S0-S4 全保护）会让 boot OTA 失效，
 因为两个副本都收不了包——这正是 `jumper` 档存在的理由。
 
-改源文件时记得同时更新 `project/Makefile` 的 `SRCS` 与 `scripts/build.ps1` 的 `$Sources`。启动文件是 `hal/startup_stm32f429xx.s`、链接脚本是 `hal/stm32f429.ld`（三份镜像共用，地址由 `--defsym` 传），两个构建入口都直接用它们。
+改源文件时记得同时更新 `scripts/build.ps1` 的 `$Sources`（唯一的构建入口；启动文件 `hal/startup_stm32f429xx.s`、链接脚本 `hal/stm32f429.ld` 三份镜像共用，地址由 `--defsym` 传）。
 
 两侧共用的 EEPROM 布局（元数据 / floor / boot 槽记录 / panic）与分区地址改完必须跑一次一致性检查：
 
