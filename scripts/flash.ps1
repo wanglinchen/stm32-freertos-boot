@@ -60,7 +60,8 @@ $BootPkgB = Join-Path $BootRoot 'build\boot_update_b.bin'
 # B 槽（含 all，因为 all 写 B 槽）用 runtime-b.bin 打的 update-b.bin。
 if (-not $PSBoundParameters.ContainsKey('UpdateBin')) {
     $wanted = if ($Mode -eq 'a') { $SlotInfo['a'].Pkg } else { $SlotInfo['b'].Pkg }
-    $UpdateBin = Join-Path $BootRoot "build\$wanted"
+    # app 包跟它的来源 bin 一起放在 runtime 的 build 里；boot\build 只放 boot 自己的产物
+    $UpdateBin = Join-Path (Split-Path -Parent $BootRoot) "runtime\build\userdebug\objects\target\bin\$wanted"
 }
 
 if (-not (Test-Path $OpenOcd)) { throw "找不到 OpenOCD: $OpenOcd" }

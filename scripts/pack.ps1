@@ -4,7 +4,10 @@
 #   .\scripts\pack.ps1 -Slot b                # 默认：B 槽 app，取 runtime-b.bin
 #   .\scripts\pack.ps1 -Target boot -Slot a -Ver 13   # boot 包（写副本 A）：取 build\boot-a.bin
 #   .\scripts\pack.ps1 -Target boot -Slot b -Ver 13   # boot 包（写副本 B）：取 build\boot-b.bin
-#   .\scripts\pack.ps1 -Bin <app.bin> -Slot b -Out .\build\update.bin -Ver 2
+#   .\scripts\pack.ps1 -Bin <app.bin> -Slot b -Out D:\tmp\update.bin -Ver 2
+#
+# app 包的默认输出跟它的来源 bin 在一起（runtime\build\<档位>\objects\target\bin\），
+# boot\build 里只放 boot 自己的产物：boot-{a,b,s0}.* 和 boot_update_{a,b}.bin。
 #
 # -Slot 决定默认输入/输出与烧录提示：A 槽镜像必须用链接在 0x08020000 的 bin，
 # B 槽必须用链接在 0x08080000 的 bin。两个槽的镜像**不能互烧**——
@@ -77,8 +80,27 @@ if ($reset -lt $lo -or $reset -ge $hi) {
 Write-Host ("[pack] {0}: reset=0x{1:X8} sp=0x{2:X8} 校验通过" -f $what, $reset, $sp) -ForegroundColor DarkGray
 
 if (-not $Out) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $BootRoot 'build') | Out-Null
-    $Out = Join-Path $BootRoot "build\$($Info.Out)"
+    if ($Target -eq 'boot') {
+        # boot 自己的包留在 boot\build（那里只放 boot 的东西）
+        New-Item -ItemType Directory -Force -Path (Join-Path $BootRoot 'build') | Out-Null
+        $Out = Join-Path $BootRoot "build\$($Info.Out)"
+    } else {
+        # app 包是 runtime 的产物：和它的来源 bin 放在一起，不往 boot\build 里塞
+        $AppPkgDir = Join-Path (Split-Path -Parent $BootRoot) 'runtime\build\userdebug\objects\target\bin'
+        if (-not (Test-Path $AppPkgDir)) {
+            throw "找不到 $AppPkgDir（先跑 runtime\scripts\build.ps1 -Slot $Slot，或用 -Out 指定输出）"
+        }
+        $Out = Join-Path $AppPkgDir $Info.Out
+    }
+}
+
+# 硬约束：boot\build 只放 boot 自己的产物（boot-{a,b,s0}.* 与 boot_update_{a,b}.bin）。
+# app 包哪怕用 -Out 显式指到这里也直接拒绝，免得 build 目录又混进非 boot 文件。
+# 先把 -Out 解析成绝对路径，否则相对写法（build\update.bin）绕得过前缀判断。
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
+$BootBuildDir = (Join-Path $BootRoot 'build').TrimEnd('\') + '\'
+if ($Target -ne 'boot' -and $Out.StartsWith($BootBuildDir, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "拒绝把 app 包写进 boot\build（$Out）：那个目录只放 boot 自己的产物，请换 -Out"
 }
 if (-not $BuildId) { $BuildId = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
 

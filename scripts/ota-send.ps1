@@ -1,6 +1,6 @@
 ﻿# YMODEM-1K 串口发送（Windows 原生 SerialPort，不依赖第三方库）
 #
-#   .\scripts\ota-send.ps1 -Port COM6 -Bin .\build\update.bin
+#   .\scripts\ota-send.ps1 -Port COM6 -Bin ..\
 #   .\scripts\ota-send.ps1 -Port COM6 -Target boot          # 发 boot 整包（默认 build\boot_update.bin）
 #
 # 发的是**整包**（128 B 头 + payload + 签名），不是裸 .bin：
@@ -59,8 +59,14 @@ function Get-Crc16([byte[]]$data, [int]$len) {
 
 # ------------------------------------------------------------------ 串口
 if (-not $Bin) {
-    $Bin = if ($Target -eq 'boot') { Join-Path (Split-Path -Parent $PSScriptRoot) 'build\boot_update.bin' }
-           else { Join-Path (Split-Path -Parent $PSScriptRoot) 'build\update.bin' }
+    $bootRoot = Split-Path -Parent $PSScriptRoot
+    $Bin = if ($Target -eq 'boot') {
+        # boot 包在 boot\build；副本 A 的包是 boot_update_a.bin（pack.ps1 -Target boot -Slot a）
+        Join-Path $bootRoot 'build\boot_update_a.bin'
+    } else {
+        # app 包跟它的来源 bin 一起放在 runtime 的 build 里
+        Join-Path (Split-Path -Parent $bootRoot) 'runtime\build\userdebug\objects\target\bin\update.bin'
+    }
     if (-not (Test-Path $Bin)) { throw "默认包不存在：$Bin（先跑 .\scripts\pack.ps1 -Target $Target）" }
 }
 $BinPath = (Resolve-Path $Bin).Path

@@ -3,7 +3,7 @@
 #   .\scripts\sdcard.ps1 -List                                  # 列出物理磁盘，先认清是哪个盘号
 #   .\scripts\sdcard.ps1 -Disk 2 -DryRun                        # 只检查包、打印将要写到哪
 #   .\scripts\sdcard.ps1 -Disk 2 -Yes                           # 真写（需要管理员权限）
-#   .\scripts\sdcard.ps1 -Disk 2 -Bin boot\build\boot_update.bin -Yes
+#   .\scripts\sdcard.ps1 -Disk 2 -Bin boot\build\boot_update_a.bin -Yes
 #
 # 为什么是"裸块"而不是拷文件：
 #   boot 里没有文件系统（预算只剩约 9 KB），它按固定块号直接读卡。
@@ -47,7 +47,8 @@ if ($Lba -lt 1) { Fail "-Lba 必须 >= 1（分区表占 0~2047）" }
 
 # ---- 2) 解析包 ----
 if ([string]::IsNullOrEmpty($Bin)) {
-    $Bin = Join-Path $PSScriptRoot '..\build\update.bin'
+    # app 包跟它的来源 bin 一起放在 runtime 的 build 里，boot\build 只放 boot 自己的产物
+    $Bin = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'runtime\build\userdebug\objects\target\bin\update.bin'
 }
 if (-not (Test-Path -LiteralPath $Bin)) { Fail "找不到包：$Bin" }
 $Bin = (Resolve-Path -LiteralPath $Bin).Path

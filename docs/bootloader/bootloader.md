@@ -261,9 +261,9 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 
 ```powershell
 # app 升级：先点脚本，再按 RESET（脚本会连发 3 s 的 'Y' 撞那个 400 ms 窗口）
-.\scripts\ota-send.ps1 -Port COM5 -Bin ..\build\update.bin
+.\scripts\ota-send.ps1 -Port COM5 -Bin ..\
 # 写 B 槽的镜像（链接在 0x08080080）
-.\scripts\ota-send.ps1 -Port COM5 -Bin ..\build\update-b.bin
+.\scripts\ota-send.ps1 -Port COM5 -Bin ..\
 # boot 自身升级：-Target boot 会改发 'B'，-Slot 选要写哪个副本（默认非活动副本）
 .\scripts\ota-send.ps1 -Port COM5 -Target boot -Slot b
 ```
@@ -295,15 +295,15 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 
 ```powershell
 # A. 文件模式（推荐）：格式化成 FAT32，把包改名拷进根目录（8.3 名，全大写）
-Copy-Item build\update.bin   E:\RUNTIME.BIN
+Copy-Item ..\
 Copy-Item build\boot_update_a.bin E:\BOOT.BIN   # 交给 A 副本设备；目标自动判定
 Copy-Item build\boot_update_b.bin E:\BOOT.BIN   # 交给 B 副本设备
 
 # B. 裸块模式：仓库自带脚本，先 -List 认盘、默认只 -DryRun，真写要 -Yes + 管理员
 boot\scripts\sdcard.ps1 -List
-boot\scripts\sdcard.ps1 -Disk 2 -Bin build\update.bin -Yes
+boot\scripts\sdcard.ps1 -Disk 2 -Bin ..\
 # 等效裸命令（\\.\PhysicalDriveN 是物理盘，写错盘会毁数据）
-dd if=build\update.bin of=\\.\PhysicalDriveN bs=512 seek=1024 conv=notrunc
+dd if=..\
 ```
 
 流程（`fml_sdupdate.c`，与串口通道共用校验）：
@@ -1074,7 +1074,8 @@ push 一压就变成栈噪声，板子反复以 `runtime fault: code=0x200080a0`
 ### 13.4 烧写的两个硬约束（重复确认）
 
 - 直接 `flash write_image` 写裸 `runtime-b.bin` 到 `0x08080000` 会让槽变 `invalid`——槽基址
-  必须先是 128 B 镜像头。要写就写 `build\update-b.bin`（含头）到 `0x08080000`，或
+  必须先是 128 B 镜像头。
+
   `build\update.bin` 到 `0x08020000`。
 - OTA 永远刷"另一个"槽：meta 指向 B 时 `Y` 目标就是 A。要更新 B 只能直接烧 `update-b.bin`。
 
