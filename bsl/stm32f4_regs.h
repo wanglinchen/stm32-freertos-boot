@@ -106,7 +106,7 @@
  * nWRP[n] = bit(16+n) 对应扇区 n，某位为 0 表示该扇区受写保护。
  * v1.12 起 boot 区占 S0-S4：S0 = 跳板 16 KB，S1-S3 = 副本 A 48 KB，S4 = 副本 B 64 KB。
  * 写选项字节要解锁 OPTKEYR 并置 OPTSTRT，boot 自己不做（会把自己锁死），
- * 由 scripts/boot.py protect 通过调试口执行。 */
+ * 由 scripts/secure.py protect 通过调试口执行。 */
 #define FLASH_OPTCR         REG32(FLASH_R_BASE + 0x14U)
 #define FLASH_OPTCR_NWRP_S0_S3_POS  16U
 #define FLASH_OPTCR_NWRP_S0_S3_MASK (0xFUL << FLASH_OPTCR_NWRP_S0_S3_POS)

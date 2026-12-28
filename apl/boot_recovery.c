@@ -150,7 +150,7 @@ void boot_recovery_enter(int fault)
             boot_ind_fault_stop();
             alarming = 0;
         }
-        /* 'Y' 是给 scripts/boot.py ota 用的快捷触发，不进命令行缓冲 */
+        /* 'Y' 是给 scripts/transfer.py ota 用的快捷触发，不进命令行缓冲 */
         if ((c == (int)'Y') || (c == (int)'y')) {
             boot_update_slot_uart_auto();
         }

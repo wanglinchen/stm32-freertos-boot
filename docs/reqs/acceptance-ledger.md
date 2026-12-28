@@ -3,7 +3,7 @@
 - 版本：boot v1.13（跳板 + 双副本、恢复模式重试上限、副本健康窗口，镜像 v23）+ runtime v12（健康确认窗口 + IWDG 基准修正）
 - 日期：2026-12-21（复核轮 + 副本健康窗口 + 免人工上板轮；§2.2 为 2026-12-20）
 - 板卡：野火 F429 挑战者 V2（STM32F429IGT6）
-- 工具：OpenOCD + CMSIS-DAP、COM6 @115200 8N1、`scripts/boot.py ota`
+- 工具：OpenOCD + CMSIS-DAP、COM6 @115200 8N1、`scripts/transfer.py ota`
 
 ## 0. 结论速览
 
@@ -53,19 +53,19 @@
   现象是块 2 起被永久 NAK，最后 `[ota] short image: got 1024 of 24996`。
 
 修法：头部只回 ACK；`recv_block()` 每条失败路径先 `link_flush()` 丢掉半帧；
-`boot.py ota` 块 0 后收不到 `'C'` 时按 ACK 直接发数据（不再抛异常）。
+`transfer.py ota` 块 0 后收不到 `'C'` 时按 ACK 直接发数据（不再抛异常）。
 
 ## 2. 本轮实测记录
 
 | 项 | 动作 | 结果 |
 | --- | --- | --- |
-| SAFE AC-1 写保护查询 | `boot.py protect query` + DAP 读 `0x40023C14` | 两边一致 `OPTCR=0x0FFFAAED`、`RDP=level 0`、`nWRP[4:0]=0x1F` |
-| SAFE AC-9 脚本干跑 | `boot.py protect enable --dry-run` | 仅打印 tcl 与命令行，未接触硬件 |
+| SAFE AC-1 写保护查询 | `secure.py protect query` + DAP 读 `0x40023C14` | 两边一致 `OPTCR=0x0FFFAAED`、`RDP=level 0`、`nWRP[4:0]=0x1F` |
+| SAFE AC-9 脚本干跑 | `secure.py protect enable --dry-run` | 仅打印 tcl 与命令行，未接触硬件 |
 | SAFE AC-5 复位源 | OpenOCD `reset run` | `reset cause: pin\|sft`（pin ✓ sft ✓；iwdg 已验；por 待人工断电） |
 | SAFE AC-6 复位源不残留 | 连做 5 次复位 | 5 次均 `pin\|sft`，无残留 `por`（RMVF 已清） |
 | SAFE AC-11 防降级 | CLI `floor 9` | `floor: refuse, no slot has v9 (best v1)`，下限未变 |
 | LED AC-2 升级窗口 | 400 ms 窗口发 `Y` | 进 `upgrade mode, target slot B`，擦除后回 `C` |
-| 串口升级端到端 | `trigger-ota.ps1` + `boot.py ota -b update-b.bin` | `[ota] done: v1 payload=24868 crc=0x74793775 sig=ok` → `upgrade ok, rebooting` |
+| 串口升级端到端 | `trigger-ota.ps1` + `transfer.py ota -b update-b.bin` | `[ota] done: v1 payload=24868 crc=0x74793775 sig=ok` → `upgrade ok, rebooting` |
 | A/B 回滚（B 无效） | 擦空 B 后复位 | `slot B: invalid` → `boot slot A attempt 1/3` → 运行 A → `attempt counter cleared` |
 | 双槽健康 | CLI `info` | A `ok v1 crc=0x660A3ADA sig=ok`、B `ok v1 crc=0x74793775 sig=ok`、`meta slot=A btry=0` |
 | 长跑稳定 | 连续监听 30 s | heartbeat 1→26 连续 `ok`，无 fault/panic |
@@ -87,7 +87,7 @@
 | shell 内直接 upgrade | shell 输入 `upgrade` | `upgrade: entering ymodem` → `upgrade mode, target slot A` → `[ota] waiting for package header ...` |
 | 元数据清除退化 | CLI `clear` 后复位 | `clear: done` → `meta: none (EEPROM missing or blank), default to slot A`，`seq` 从 1 重建 |
 | 槽内容恢复 | `update.bin` 写 `0x08020000`（含 128 B 头） | `mdw` 读到 `544f4f42 00090002 000060e4 e2861b66` → `slot A: v9 ok` |
-| USART3 升级口（`BSL_LOG_UART=3`） | 改 `bsl_board.h` 后 `boot.py build`，接 COM5（FTDI） | 日志与升级口同在 USART3，行为与 USART1 版一致 |
+| USART3 升级口（`BSL_LOG_UART=3`） | 改 `bsl_board.h` 后 `build.py`，接 COM5（FTDI） | 日志与升级口同在 USART3，行为与 USART1 版一致 |
 | USART3 窗口触发 | 400 ms 内发 `Y` | `upgrade mode, target slot B` |
 | USART3 端到端（A 槽） | `ota-send -Port COM5 -ResetVia openocd` | `[ota] done: v9 payload=24804 crc=0xE2861B66 sig=ok` → `upgrade ok, rebooting` |
 | USART3 端到端（B 槽） | 同上，包换 `update-b.bin` | `[ota] done: v5 payload=24960 crc=0x6E301474 sig=ok` |
@@ -96,13 +96,13 @@
 
 | 用例 | 操作 | 实测 |
 | --- | --- | --- |
-| 一次性迁移 | `boot.py flash migrate` | 三步 `Verified OK`（B@`0x08010000`→跳板@`0x08000000`→A@`0x08004000`）；复位后 `[jumper] S0 resident` → `pick A reason=1` → `jump 0x0800928D` → boot v1.12 → app，runtime heartbeat 正常 |
+| 一次性迁移 | `flash.py migrate` | 三步 `Verified OK`（B@`0x08010000`→跳板@`0x08000000`→A@`0x08004000`）；复位后 `[jumper] S0 resident` → `pick A reason=1` → `jump 0x0800928D` → boot v1.12 → app，runtime heartbeat 正常 |
 | 跳板记录优先 | 复位观察 | `rec slot=B btry=0 seq=13` → `pick B reason=1` → `jump 0x080152A9` |
 | 跳板无记录 | CLI `bootclear` 后复位 | `rec none` → `pick A reason=3`（同版本取 A） |
 | 副本头损坏 | 擦 S1（整段 A 头）后复位 | `A ... invalid (magic)` → `pick B`，启动链完整 |
 | 副本 payload 半写 | 擦 S2（A 的 payload 中间）后复位 | `A ... invalid (crc32)` → `pick B`，启动链完整 |
 | boot 自更新（写非活动副本） | 跑在 A 上，`ota-send -Port COM5 -Target boot` 推 B 包 | `target copy B @0x08010000 (active is A)` → `done: v15 payload=29156 crc=0x8F8E43FA sig=ok` → `new copy committed, rebooting` → 跳板 `B v15` → `pick B`；**A 全程未擦** |
-| WRP jumper 档 | `boot.py protect jumper` → 新会话 `boot.py protect query` | `nWRP[4:0]=0x1E`（S0 已保护、A/B 可写）；`boot.py flash jumper` 烧 S0 报 WRPERR 失败，`boot.py flash boota` 仍 `Verified OK` |
+| WRP jumper 档 | `secure.py protect jumper` → 新会话 `secure.py protect query` | `nWRP[4:0]=0x1E`（S0 已保护、A/B 可写）；`flash.py jumper` 烧 S0 报 WRPERR 失败，`flash.py boota` 仍 `Verified OK` |
 | 写保护日志三态 | 复位 | `[boot] wrp: jumper S0 frozen, copies A/B writable`（不再误报 not fully protected） |
 | 恢复模式 | 400 ms 窗口发 `R`，进 shell | `bootinfo` → `active: B (from record, btry=0 seq=23)`、`copy A/B ok v16 crc` 与构建一致；`sig` 列出 app/slot 与 boot 两副本四个签名；`bootclear` → `record cleared, jumper falls back to version` |
 | 错副本包被拒（T7） | 跑在 A 上推 A 包 / 跑在 B 上推 B 包 | `[ota] reject: package is linked for the RUNNING image (reset 0x08009384), target untouched` → `failed=FML_SD_ERR_ACTIVE (-11)`；`jumper` 复查两份副本完好，**一个扇区都没擦** |
@@ -116,7 +116,7 @@
 | 三次启动期崩溃回滚（SAFE AC-17） | `0x1000FFF0` 写 10，复位连抓 30 s | `attempt 1/3` → `2/3` → `3/3` 每轮 `[HAL][panic] PANIC: fault injection: panic path`；第 4 次复位 `rollback: slot B tried 3 times without clearing btry` → `boot slot A attempt 1/3` → A 槽 `boot ok, attempt counter cleared` |
 | 恢复模式重试上限（SAFE AC-18） | 擦掉两槽首扇区（`flash erase_sector 0 5 5` / `0 8 8`）造成双槽无效，复位连抓 95 s | `recovery attempt 1/5` … `5/5`，每轮 `fault: beeping until watchdog reset` + 6 s IWDG（`reset cause: pin|iwdg`）；第 6 次 `give up auto-retry (6/5), red led keeps blinking, waiting for manual recovery`，之后**不再复位** |
 | 超限后静音（GPIO 采样） | 停在 give up 态，OpenOCD 采 `GPIOH->ODR` / `GPIOI->ODR` 30 点，100 ms 间隔 | `H=1800`（红亮）/ `H=1C00`（全灭）各约 500 ms 交替、`I=0000` 全程为低 = 蜂鸣不响 |
-| 恢复后回归 | 重打 `update.bin`（槽 a v11）→ `boot.py flash a` / `boot.py flash b` → 复位 | 两槽均 v11（A crc `0x55A35036` / B crc `0x2EF57790`），跳 B、健康窗口过后 `attempt counter cleared`，恢复计数在跳转前清零 |
+| 恢复后回归 | 重打 `update.bin`（槽 a v11）→ `flash.py a` / `flash.py b` → 复位 | 两槽均 v11（A crc `0x55A35036` / B crc `0x2EF57790`），跳 B、健康窗口过后 `attempt counter cleared`，恢复计数在跳转前清零 |
 
 
 ### 2.3 复核轮：IWDG 超时基准修正（2026-12-21，boot v22 / runtime v12）
@@ -196,20 +196,20 @@
 
 ## 4. 遗留
 
-- `boot.py ota` 结束阶段仍会读到 boot 的 `'C'`（`空块未 ACK（0x43）`告警），
+- `transfer.py ota` 结束阶段仍会读到 boot 的 `'C'`（`空块未 ACK（0x43）`告警），
   只是告警不影响结果；如需彻底对齐，可在 EOT 握手后不再补 `'C'`。
-- 等块 0 期间设备每秒重发 `'C'`，上位机可能把它读成"响应"——`boot.py ota` 里已按
+- 等块 0 期间设备每秒重发 `'C'`，上位机可能把它读成"响应"——`transfer.py ota` 里已按
   "跳过 `'C'`、只在 ACK/NAK/超时才处理"处理；第三方终端（SecureCRT 等）不受影响（它们自己就是发送方）。
 - 写保护：v1.12 已上板验证 **jumper 档**（`nWRP=0x1E`，S0 冻结、A/B 可写，boot OTA 仍可用）。
   `-Action enable`（S0-S4 全保护）会在关掉 boot OTA 的同时把 boot 自己锁死，只在量产出厂时收口。
-  开发期回到全可写：`boot.py protect disable`。
-- `boot.py protect` 写选项字节时必须先清 `OPTCR.OPTLOCK`（bit0），否则 `mww` 只改寄存器镜像：
+  开发期回到全可写：`secure.py protect disable`。
+- `secure.py protect` 写选项字节时必须先清 `OPTCR.OPTLOCK`（bit0），否则 `mww` 只改寄存器镜像：
   同一会话读回"成功"，换新会话就从 flash 重载成旧值。脚本已修，并在写后检查 `FLASH_SR.WRPERR`。
 - **D-4（v1.12 上板新发现）boot 自身 OTA 先擦后判，错包会毁掉唯一备份副本**：
   `fml_ota` 原来在块 0（只有文件名和长度）之后就擦目标副本，而"这个包给谁链接的"要看首块数据里的
   Reset。于是跑在 A 上推 A 包时，B 先被擦成灰、再在整包校验里报 `reset out of range`——备份没了。
   → 擦除下移到首块到手之后，按包内 Reset（payload+4、清 Thumb 位）判归属：落在活动副本区间直接拒
   `FML_SD_ERR_ACTIVE (-11)`，落在两区间之外拒 `-8`，两条都**未擦除**。SD 路径本来就是这个语义。
-  顺带把 `boot.py ota` 失败后的日志抓取补齐（原来 CAN 之后直接退出，拒绝原因被截掉）。
-- `boot.py ota` 在 boot 升级完成后会读到"空块未 ACK（0xFFFFFFFF）"——设备此时已经在 reboot，
+  顺带把 `transfer.py ota` 失败后的日志抓取补齐（原来 CAN 之后直接退出，拒绝原因被截掉）。
+- `transfer.py ota` 在 boot 升级完成后会读到"空块未 ACK（0xFFFFFFFF）"——设备此时已经在 reboot，
   末尾判定仍为 ok。属告警噪音，不影响结果。

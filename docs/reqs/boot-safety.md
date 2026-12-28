@@ -24,8 +24,8 @@ bootloader 是整块板子上**唯一必须永远可用**的那段代码，但�
 
 | 编号 | 要求 | 状态 |
 | --- | --- | --- |
-| R-SAFE-1 | boot 区（S0–S4，`0x08000000`–`0x0801FFFF`）应配置写保护（OPTCR 的 `nWRP[4:0] = 0`），使任何来自固件的擦写尝试得到 `WRPERR` 而不是真的擦掉 boot | 已实现（脚本 `scripts/boot.py protect enable`） |
-| R-SAFE-2 | **boot 不得在运行时代码里修改选项字节**：写错一次就可能把自己永久锁成只读，且无法回退。加固只能由 `boot.py protect` 经调试口执行 | 已实现（boot 只读 OPTCR） |
+| R-SAFE-1 | boot 区（S0–S4，`0x08000000`–`0x0801FFFF`）应配置写保护（OPTCR 的 `nWRP[4:0] = 0`），使任何来自固件的擦写尝试得到 `WRPERR` 而不是真的擦掉 boot | 已实现（脚本 `scripts/secure.py protect enable`） |
+| R-SAFE-2 | **boot 不得在运行时代码里修改选项字节**：写错一次就可能把自己永久锁成只读，且无法回退。加固只能由 `secure.py protect` 经调试口执行 | 已实现（boot 只读 OPTCR） |
 | R-SAFE-3 | boot 启动时读取 OPTCR 判断 S0–S4 是否已保护；未保护时串口打印一条警告，但**不阻止启动**（开发期要能反复烧 boot） | 已实现 |
 | R-SAFE-4 | **IWDG 归 app 所有**：boot 正常路径不启动 IWDG；`fml_jump_to_image()` 不得对 IWDG 做任何操作；app 必须在自身初始化完成后启动 IWDG 并持续喂，启动到首次喂狗的间隔由 app 自己保证 < 溢出时间。**唯一例外（v1.10）**：boot 停在故障驻留环且无人接管时，`bsl_wdt_start_fault()` 启动 6 s 的 IWDG 且不喂，用复位结束蜂鸣告警——此时唯一去向就是复位，不存在"跳转后没人喂"的竞态 | 已实现（boot 正常路径不碰 IWDG；故障态例外已上板验证） |
 | R-SAFE-5 | boot 启动时读 `RCC_CSR` 复位标志，打印成 `por/bor/pin/iwdg/wwdg/sft/lpwr` 短串；看门狗复位额外打印一行提示；打印后写 `RMVF` 清除，使 app 读到干净状态 | 已实现 |
@@ -44,9 +44,9 @@ bootloader 是整块板子上**唯一必须永远可用**的那段代码，但�
 | 项 | 约定 |
 | --- | --- |
 | WRP 防什么 | 只防**固件自己**误擦 boot 区；有 SWD 就能改选项字节，它**不是**安全边界 |
-| WRP 的真实代价 | 启用后 `boot.py flash all`（全片擦除）会失败（`WRPERR`）。重烧 boot 前必须先 `boot.py protect disable`，烧完再 `enable` 或 `run` |
+| WRP 的真实代价 | 启用后 `flash.py all`（全片擦除）会失败（`WRPERR`）。重烧 boot 前必须先 `secure.py protect disable`，烧完再 `enable` 或 `run` |
 | WRP 三档 | `enable` 保护 S0-S4（最严，但 boot 自更新不可用，因为暂存区写不进去）；`run` 只保护 S0-S3 运行区（**推荐**：运行区锁死、自更新通道保留）；`disable` 全解除；v1.9 另加 `stage` 只锁 S4 |
-| 量产流程 | 烧 boot → 烧 app → `boot.py protect disable` 确认可擦 → `boot.py protect run` → 断电重启确认日志里没有 `warn:` |
+| 量产流程 | 烧 boot → 烧 app → `secure.py protect disable` 确认可擦 → `secure.py protect run` → 断电重启确认日志里没有 `warn:` |
 | RDP | 本需求**不启用**读保护。RDP level 1 会连 SWD 一起关，必须配套“解保护 = 全片擦除”的救砖流程，属于产品化阶段单独决策（Q1） |
 | 复位标志归属 | boot 读完就清；app 若要判断自己的复位原因，必须自己重新触发并读取，不能指望 boot 留下来的标志 |
 | 看门狗超时 | 建议 ≥ 2 s：boot 有 1 s 展示窗、擦 384 KB 约 5 s，虽然 boot 不喂狗，但 app 首次喂狗前要跑完时钟/外设初始化 |
@@ -55,20 +55,20 @@ bootloader 是整块板子上**唯一必须永远可用**的那段代码，但�
 
 | 编号 | 验证方法 | 通过判据 |
 | --- | --- | --- |
-| AC-1 | `boot.py protect`（默认 action） | 打印 `OPTCR`、`RDP`、`nWRP[3:0]`，与 DAP 直读 `0x40023C14` 一致 |
-| AC-2 | `boot.py protect enable` 后断电重启 | 串口日志**不再**出现 `[boot] warn: boot sectors S0-S4 not fully write-protected` |
-| AC-3 | 保护状态下 `boot.py flash all` | 明确失败并报 `WRPERR`（期望行为，不是缺陷）；`boot.py protect disable` 后可正常全片擦除 |
+| AC-1 | `secure.py protect`（默认 action） | 打印 `OPTCR`、`RDP`、`nWRP[3:0]`，与 DAP 直读 `0x40023C14` 一致 |
+| AC-2 | `secure.py protect enable` 后断电重启 | 串口日志**不再**出现 `[boot] warn: boot sectors S0-S4 not fully write-protected` |
+| AC-3 | 保护状态下 `flash.py all` | 明确失败并报 `WRPERR`（期望行为，不是缺陷）；`secure.py protect disable` 后可正常全片擦除 |
 | AC-4 | app 里故意调 `bsl_flash_erase_sector(0)` | 返回错误、boot 区内容不变（`0x08000000` 处首字仍为初始 MSP）、复位后 boot 仍能启动 |
 | AC-5 | 分别用「上电」「按 RESET」「看门狗」「`NVIC_SystemReset()`」让板子复位 | 串口日志依次为 `reset cause: por`、`pin`、`iwdg`（或 `wwdg`）、`sft`，且看门狗那一次多一行 `note: watchdog reset` |
 | AC-6 | 连按 RESET 5 次 | 每次都打印 `pin`，不会残留上一次的 `por`（证明 `RMVF` 已清） |
 | AC-7 | 构造一个 Reset 指向 `0x08000000`（boot 自己）的镜像头 | 校验失败，报 `app image invalid`，进红灯 + 蜂鸣，**不出现**无限自重启动 |
 | AC-8 | 长时间运行 app（IWDG 已开） | 不出现“周期性复位 + 日志每轮都从 banner 开始”，即跳转与喂狗时序无竞争 |
-| AC-9 | `boot.py protect enable --dry-run` | 只打印 `protect.tcl` 与 OpenOCD 命令行，不接触硬件 |
+| AC-9 | `secure.py protect enable --dry-run` | 只打印 `protect.tcl` 与 OpenOCD 命令行，不接触硬件 |
 | AC-10 | A 槽烧 v3、B 槽烧 v2，恢复模式执行 `floor 3` 后复位 | B 槽打印 `below floor v3, rejected`，跳到 A；`floor 0` 后 B 恢复可用 |
 | AC-11 | 恢复模式执行 `floor 9`（两槽最高为 v3） | 打印 `refuse, no slot has v9 (best v3)`，下限不变 |
-| AC-12 | 用 `boot.py pack --unsigned` 打一个包走串口升级 | boot 报 `unsigned image`（-8）并放弃，原镜像不受影响 |
+| AC-12 | 用 `pack.py --unsigned` 打一个包走串口升级 | boot 报 `unsigned image`（-8）并放弃，原镜像不受影响 |
 | AC-13 | 把已签名的包改 1 字节（payload 或 `img_ver`）再传 | boot 报 `signature mismatch`（-9）；若同时 CRC 坏了则报 `crc32 mismatch`（-7），两者都可接受，关键是**不写元数据、不切槽** |
-| AC-14 | `boot.py pack -t boot` + `boot.py ota -t boot`，复位观察 | 打印 `boot-upgrade: staged ok, rebooting to apply` → 复位后运行区被替换成新 boot 版本，`nm` 确认搬运函数在 `0x2000xxxx` |
+| AC-14 | `pack.py -t boot` + `transfer.py ota -t boot`，复位观察 | 打印 `boot-upgrade: staged ok, rebooting to apply` → 复位后运行区被替换成新 boot 版本，`nm` 确认搬运函数在 `0x2000xxxx` |
 | AC-15 | 卡上放一个**低于 floor** 的包和一份改过 1 字节的包，各走一次 `sdupdate b` | 前者报 `below anti-rollback floor`、后者报 `crc/signature mismatch`；两次 Flash 内容都不变（`sdupdate` 前先用 `info` 记下两槽 crc 对比） |
 | AC-16 | 正常启动，观察 runtime 前 10 拍心跳 | 启动时打印 `health check armed (10 s before btry is cleared)`；第 10 拍后打印 `healthy after 10 s, attempt counter cleared`，之后 boot 读到 `btry=0`。**已上板**（v11 / boot v21） |
 | AC-17 | 向 `0x1000FFF0` 注入 3（连续三次启动期 panic），复位观察 | boot 依次打印 `attempt 1/3`、`2/3`、`3/3` 且每轮 btry 递增；第 4 次复位打印 `rollback: slot B tried 3 times without clearing btry` 并跳 A 槽（A 槽随后 `boot ok, attempt counter cleared`）。**已上板** |
@@ -96,7 +96,7 @@ bootloader 是整块板子上**唯一必须永远可用**的那段代码，但�
 
 | 需求 | 落点 |
 | --- | --- |
-| R-SAFE-1/2/3 | `boot/scripts/boot.py protect`（enable/run/disable）、`boot/bsl/bsl_flash.c`（`bsl_flash_wrp_s0_s3` / `_wrp_run_area` / `_wrp_stage_area`）、`boot/bsl/stm32f4_regs.h`（`FLASH_OPTCR`） |
+| R-SAFE-1/2/3 | `boot/scripts/secure.py protect`（enable/run/disable）、`boot/bsl/bsl_flash.c`（`bsl_flash_wrp_s0_s3` / `_wrp_run_area` / `_wrp_stage_area`）、`boot/bsl/stm32f4_regs.h`（`FLASH_OPTCR`） |
 | R-SAFE-4 | `boot/fml/fml_jump.c`（注释约定）、`boot/apl/boot_main.c`（头注释 + 故障态 `bsl_wdt_start_fault()`）、`boot/bsl/bsl_wdt.c`；runtime 侧 `runtime/bsl/bsl_wdt.c`（故障态启动） |
 | R-SAFE-5 | `boot/bsl/bsl_reset.c/.h`、`boot/apl/boot_main.c`（打印 + 清除）、`boot/bsl/stm32f4_regs.h`（`RCC_CSR`） |
 | R-SAFE-6 | `boot/fml/fml_image.c`（`fml_image_check_vec`，Reset 范围显式化） |

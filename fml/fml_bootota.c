@@ -53,7 +53,7 @@ int fml_bootota_receive(fml_ota_progress_t progress)
 
     if (bsl_flash_wrp_boot_region() != 0) {
         bsl_uart_puts("[boot] boot-upgrade: boot region S0-S4 is write-protected\r\n");
-        bsl_uart_puts("[boot] boot-upgrade: run scripts/boot.py protect disable first\r\n");
+        bsl_uart_puts("[boot] boot-upgrade: run scripts/secure.py protect disable first\r\n");
         return -2;
     }
 

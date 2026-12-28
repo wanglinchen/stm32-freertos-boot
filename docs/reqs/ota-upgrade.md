@@ -45,7 +45,7 @@
 - A 槽 384 KB 正好到 `0x0807FFFF`，与 B 槽起点无缝相接，没有空洞。
 - **app 升级不需要 staging 区**：接收时直接写非生效槽，写坏也不影响正在运行的镜像。
 - **boot 自更新必须有暂存区**：不能边擦边跑，所以 boot 区拆成 64 KB 运行 + 64 KB 暂存；
-  四个区域首尾相接，由 `scripts/boot.py parity` 断言。
+  四个区域首尾相接，由 `scripts/parity.py` 断言。
 
 ## 4. A/B 双槽与回滚
 
@@ -78,7 +78,7 @@
 | R-OTA-13 | **传输内容是"整包"（头 + payload），boot 不再自己造头**：签名必须由打包端计算，现场造头等于把签名作废。旧流程（裸 bin）与 hdr v1 包一律拒绝 |
 | R-OTA-14 | 镜像必须验签（`FML_SIGN_REQUIRE=1`）：未签名 / 验签失败都算整体校验失败，走 R-OTA-11 的中止路径 |
 | R-OTA-15 | **boot 包走独立目标**：触发字符 `B`（或恢复模式 `bootup`），目标固定为暂存区 S4，向量表校验范围为运行区 `[0x08000000, 0x08010000)`；收完置 pending 后复位，由启动闸门搬运 |
-| R-OTA-16 | **升级口可切换**：`bsl_board.h` 的 `BSL_LOG_UART` 选 1 或 3，再 `boot.py build`；日志与升级口必须同一路 |
+| R-OTA-16 | **升级口可切换**：`bsl_board.h` 的 `BSL_LOG_UART` 选 1 或 3，再 `build.py`；日志与升级口必须同一路 |
 | R-OTA-17 | **SD 卡是第二条升级通道**：优先按文件取包（卡为 FAT32 时读根目录 8.3 名 `RUNTIME.BIN` / `BOOT.BIN`，只读、不认 LFN/exFAT/子目录），不成立则回落到固定块号（`FML_SD_PKG_LBA`，默认 1024）的裸块；`sdupdate a\|b\|boot` 或上电按住 KEY1 触发 |
 | R-OTA-18 | **各通道共用同一套校验**：CRC32 + HMAC-SHA256 验签 + Reset 落点 + 防降级 floor，结论必须一致；不允许任何通道自带一套"宽松校验" |
 | R-OTA-19 | **SD 通道的落盘顺序与不动 Flash 的边界**：先整段擦完再逐块"读卡→写 Flash"；包头非法 / 包过大 / 低于 floor / 目标被 WRP 时不得动 Flash |
@@ -100,8 +100,8 @@
 | 参数 | 取值 | 说明 |
 | --- | --- | --- |
 | 升级触发窗口 | 400 ms | 上电后等触发字符的时间；窗口内不打印大段日志 |
-| 触发字符 | `Y`（app）/ `B`（boot） | 与 `boot.py ota -t app\|boot` 一致 |
-| 串口 | 115200 8N1，USART1 或 USART3 | 由 `-Uart` 编译期选定（R-OTA-16） |
+| 触发字符 | `Y`（app）/ `B`（boot） | 与 `transfer.py ota -t app\|boot` 一致 |
+| 串口 | 115200 8N1，USART1 或 USART3 | 由 `bsl_board.h` 的 `BSL_LOG_UART` 编译期选定（R-OTA-16） |
 | USB | 全速 12 Mbps（CDC-ACM 虚拟串口，`SET_LINE_CODING` 只记录不调速） | OTG_HS + 片内 FS PHY，PB14/PB15，HSE 25 MHz→48 MHz（R-OTA-20） |
 | SD 卡 | SDIO 1 位（CLK=PC12/CMD=PD2/D0=PC8），400 kHz 认卡 → 12 MHz 读 | 文件优先（FAT32 根目录 8.3 名），否则回落 LBA 1024 裸块（R-OTA-17） |
 | SD 读速（预期） | 约 0.6 ms / 512 B 块（CMD17 逐块） | 瓶颈在 Flash 逐字节编程（PSIZE x8），不在卡 |
@@ -156,7 +156,7 @@
 | --- | --- | --- | --- |
 | Q1 | 分区是否照搬参考工程的 **A 384 KB / B 512 KB 非对称**，还是改成对称 384 KB × 2 | 决定链接脚本、擦除顺序、可用容量 | 照搬（已被参考工程实测，且 `--defsym` 双槽链接方式现成） |
 | Q2 | 元数据放 **EEPROM**（参考工程做法）还是片内 Flash 单独 meta 扇区 | Flash meta 要占 128 KB 扇区，且 `btry` 频繁写会吃擦写寿命 | EEPROM + 双副本 CRC16（理由见 R-META-3） |
-| Q3 | 升级口用 **USART1（PA9/PA10，当前 boot 日志口）** 还是 **USART3（PC10/PC11，参考工程用法）** | 参考工程 README 明确：这块板 J80/J81 跳帽不在时 CH340/USART1 整条链路是死的，所以它改用 USART3 | **v1.2 已决**：两个口都支持，编译期把 `bsl_board.h` 的 `BSL_LOG_UART` 改成 1 或 3 再 `boot.py build`（默认 1）。理由：现场跳帽不可靠时不必改代码；代码路径只差使能位与引脚宏 |
+| Q3 | 升级口用 **USART1（PA9/PA10，当前 boot 日志口）** 还是 **USART3（PC10/PC11，参考工程用法）** | 参考工程 README 明确：这块板 J80/J81 跳帽不在时 CH340/USART1 整条链路是死的，所以它改用 USART3 | **v1.2 已决**：两个口都支持，编译期把 `bsl_board.h` 的 `BSL_LOG_UART` 改成 1 或 3 再 `build.py`（默认 1）。理由：现场跳帽不可靠时不必改代码；代码路径只差使能位与引脚宏 |
 | Q4 | 是否保留现有 **128 B 镜像头**（magic/版本/size/crc32/build_id） | 保留则包自校验、恢复模式下不依赖 EEPROM；去掉则完全对齐参考工程 | 保留 |
 | Q5 | runtime 是否接受 R-META-4 的“启动后清 btry”契约 | 需要 runtime 新增最小 I2C + EEPROM 写（约 100 行），否则回滚机制无法闭环 | 接受，作为本需求的必做项 |
 | Q6 | 是否增加 **KEY1(PA0) 按住上电进升级** 的触发方式 | 串口 `Y` 需要主机先发字符；按键触发更适合“人拿着板子现场刷” | 暂不做，仅 `Y` + 恢复模式 |
@@ -169,8 +169,8 @@
 | R-AB-1～7 | `boot/apl/boot_main.c`（选槽/回滚/跳转移交）、`boot/fml/fml_image.c`（校验）、`boot/bsl/bsl_flash.c`（按槽地址擦写） |
 | R-OTA-1～12 | 新增 `boot/bsl/bsl_ymodem.c/.h`、`boot/fml/fml_ota.c/.h`、`boot/apl/boot_main.c`（触发窗口） |
 | R-META-1～5 | 新增 `boot/bsl/bsl_eeprom.c/.h`（AT24C02 页写 + CRC16）、`runtime/bsl/bsl_eeprom.c`（清 btry） |
-| 双槽链接 | `runtime/project/stm32f429_runtime.ld`（`DEFINED(__slot_origin)` 兜底 + `--defsym`）、`runtime/Makefile`（`SLOT=a|b`）、`boot/scripts/boot.py`（`pack` 子命令） |
-| 主机侧发送工具 | `boot/scripts/boot.py ota`（`<端口>` / `-b` / `-t app\|boot`，YMODEM 收尾补 `Y`） |
+| 双槽链接 | `runtime/project/stm32f429_runtime.ld`（`DEFINED(__slot_origin)` 兜底 + `--defsym`）、`runtime/Makefile`（`SLOT=a|b`）、`boot/scripts/pack.py` |
+| 主机侧发送工具 | `boot/scripts/transfer.py ota`（`<端口>` / `-b` / `-t app\|boot`，YMODEM 收尾补 `Y`） |
 
 ## 13. 参考实现已验证的坑（照抄即可避开）
 
@@ -210,7 +210,7 @@
 
 | 项 | 需求写法 | 实现 | 原因 |
 | --- | --- | --- | --- |
-| 升级包来源 | 上位机推 "128 B 头 + payload" | 上位机只推裸 bin，头由 boot 收完后生成 | 上位机不必知道镜像格式；`boot.py pack` 仍保留给"预置烧写"用 |
+| 升级包来源 | 上位机推 "128 B 头 + payload" | 上位机只推裸 bin，头由 boot 收完后生成 | 上位机不必知道镜像格式；`pack.py` 仍保留给"预置烧写"用 |
 | 块 0 头格式 | 未规定 | `<文件名>\0<size> <ver> <build_id>\0` | 需要 size 才能正确截断末块；版本号随包带过来省一次改代码 |
 | 结束阶段 | 未规定 | EOT→NAK→EOT→ACK→'C'→空块 0→ACK | 标准 YMODEM 握手，兼容 sz/lrzsz |
 | 失败回退 | 未规定 | 原槽镜像仍在就直接跳回原槽 | 不让板子停在"升级态"等人 |
@@ -219,7 +219,7 @@
 ### 11.4 验证状态
 
 - 编译（v1.6 → v1.7）：v1.6 时 boot `text 23880 B` / `boot.bin 23884 B`（72.9%）；加 FAT32 后现为 `text 26064 B` / `boot.bin 26076 B`（79.6%），`-Uart 3` 变体 26084 B；runtime A/B 槽各 `24444 B`，`__rom_start` 分别为 `0x08020080` / `0x08080080`。
-- 布局一致性：`python boot\scripts\boot.py parity` 通过（panic 记录与元数据布局一致、区域不重叠）；把任一侧 magic 改坏能被判出。
+- 布局一致性：`python boot\scripts\parity.py` 通过（panic 记录与元数据布局一致、区域不重叠）；把任一侧 magic 改坏能被判出。
 - 静态核对：`fml_meta_crc16("123456789")` 与 XMODEM 标准值 `0x31C3` 一致（上位机脚本同算法同结果）。
 - **已上板（2026-12-19，见 bootloader.md §8.8）**：整片擦除 + boot/update/update-b 三区烧写均 Verified OK；
   EEPROM 元数据双副本读写、两槽 CRC32 + 验签、`meta: slot=A btry=0 seq=3`、跳转后 runtime 启动并清 btry，全部实测通过。
@@ -241,13 +241,13 @@
 | 项 | 内容 |
 | --- | --- |
 | 协议内容 | 由"裸 bin（boot 现场造头）"改为"整包（头 + payload）"；`fml_ota_receive(const fml_ota_target_t*)` 从 `tgt->base` 起原样写入，末尾整体校验 |
-| 破坏性 | 旧流程与 hdr v1 包全部被拒（`bad hdr_ver` -2），上位机必须用新版 `boot.py pack` 打包 |
-| 验签 | `boot.py pack` 用 `fml_sign_key.h` 的密钥算 HMAC-SHA256，写 `sig_alg/sig_len/sig`；boot 在 CRC32 之后验签，失败 -9，未签名 -8 |
+| 破坏性 | 旧流程与 hdr v1 包全部被拒（`bad hdr_ver` -2），上位机必须用新版 `pack.py` 打包 |
+| 验签 | `pack.py` 用 `fml_sign_key.h` 的密钥算 HMAC-SHA256，写 `sig_alg/sig_len/sig`；boot 在 CRC32 之后验签，失败 -9，未签名 -8 |
 | 目标抽象 | `fml_ota_target_t{base,size,first_sector,last_sector,vec_lo,vec_hi,name}` + `fml_ota_target_from_slot()`；app 用槽区间，boot 用暂存区 + 运行区向量范围 |
 | boot 通道 | 触发字符 `B`/`b`，恢复模式命令 `bootup`；收完写 pending（EEPROM 0xD0）→ 复位 → `fml_bootota_boot_guard()` 搬运 |
-| 窗口保护 | 暂存区被 WRP 保护时 `fml_bootota_receive()` 先打印 `stage S4 is write-protected` 并提示 `boot.py protect run`，不浪费一次擦除 |
-| 脚本 | `boot.py pack -t app\|boot`、`boot.py ota -t app\|boot`（`-Bin` 可省略） |
-| 验证 | 两个包均 `--dump` 通过（boot `sig=OK`，app `24572 B` / `sig=OK`）；`boot.py parity` 通过；启动链已上板（§8.8），boot 自更新搬运未上板 |
+| 窗口保护 | 暂存区被 WRP 保护时 `fml_bootota_receive()` 先打印 `stage S4 is write-protected` 并提示 `secure.py protect run`，不浪费一次擦除 |
+| 脚本 | `pack.py -t app\|boot`、`transfer.py ota -t app\|boot`（`-b` 可省略） |
+| 验证 | 两个包均 `--dump` 通过（boot `sig=OK`，app `24572 B` / `sig=OK`）；`parity.py` 通过；启动链已上板（§8.8），boot 自更新搬运未上板 |
 
 ### 11.7 v1.3 增补：SD 卡升级通道（2026-12-19）
 
@@ -256,8 +256,8 @@
 | 硬件 | 板载 J28 走片内 SDIO：CLK=PC12、CMD=PD2、D0=PC8（D1=PC9 闲置）；**D2/D3 与 USART3 同脚（PC10/PC11），故只跑 1 位模式**——1 位下 SD 与 USART3 可共存，不再互斥 |
 | 时钟 | SDIO 需要 48 MHz，而 boot 主频是 HSI 16 MHz：`bsl_board_pll48_init()` 只开 PLL（M=16/N=192/P=2/Q=4 → VCO 192 MHz、Q 出 48 MHz），**不改 SW 切换**，故 SysTick / 串口分频 / YMODEM 超时常数一律不动 |
 | 驱动 | `bsl/bsl_sd.{h,c}`（约 350 行，寄存器级）：CMD0→CMD8→CMD55/ACMD41→CMD2→CMD3→CMD9→CMD7，(SDSC) CMD16；认卡 400 kHz、数据 12 MHz；单块 CMD17 + FIFO 轮询（不用 CMD18/CMD12，也不用 DMA）；µs 延时走 DWT CYCCNT |
-| 包位置 | 裸块回退：`FML_SD_PKG_LBA`（默认 1024，即 512 KB 偏移）之后的连续块；文件模式（v1.4 增补）：FAT32 根目录的 `RUNTIME.BIN` / `BOOT.BIN`。两者内容都是 `boot.py pack` 打出的同一个整包 |
-| 写卡方式 | 产线/现场：`dd if=update.bin of=\\.\PhysicalDriveN bs=512 seek=1024 conv=notrunc`（Windows 用管理员 PowerShell + `Get-Disk` 确认盘号）；或 `boot\scripts\boot.py sdcard` |
+| 包位置 | 裸块回退：`FML_SD_PKG_LBA`（默认 1024，即 512 KB 偏移）之后的连续块；文件模式（v1.4 增补）：FAT32 根目录的 `RUNTIME.BIN` / `BOOT.BIN`。两者内容都是 `pack.py` 打出的同一个整包 |
+| 写卡方式 | 产线/现场：`dd if=update.bin of=\\.\PhysicalDriveN bs=512 seek=1024 conv=notrunc`（Windows 用管理员 PowerShell + `Get-Disk` 确认盘号）；或 `boot\scripts\transfer.py sdcard` |
 | 流程 | 读首块取头 → 校验 magic/hdr_ver/size/不越卡尾 → 比 floor（低则 -9）→ WRP 检查 → PVD → **整段擦完** → 逐块"读卡→写 Flash" → `fml_image_check_vec()` 回读做 CRC32+HMAC+Reset 检查 → 写元数据 |
 | 为什么先擦完再读 | 一次扇区擦除耗时 1~2 s，期间取指与 SDIO 中断都无法推进；边擦边读会打乱卡的多块节奏。先擦后读只用一份 512 B 缓冲 |
 | 目标选择 | `sdupdate a\|b` 显式指定；`sdupdate boot` 走暂存区；上电按住 KEY1 时自动挑"非当前生效槽"（当前槽能跑就写另一个，坏了就原地刷） |
@@ -265,7 +265,7 @@
 | CLI | `sd`（只读：卡类型/容量/包版本与长度）、`sdupdate a\|b\|boot`；`help` 已列 |
 | 返回码 | `0` OK / `-1` 无卡 / `-2` 包头非法 / `-3` 包过大 / `-4` 读卡错 / `-5` 电压不足 / `-6` 擦除错 / `-7` 写错 / `-8` 回读校验失败 / `-9` 低于 floor / `-10` 目标被 WRP |
 | 体积 | 落地当时：boot `text 23880 B` / `boot.bin 23884 B`（72.9%）；现为 26076 B（79.6%，见 §11.8） |
-| 验证 | 两路 UART 变体 0 error 0 warning、`boot.py parity` 通过、v6 boot 包 `crc32=0x718B21D6 sig=OK`；**SD 认卡与升级未上板** |
+| 验证 | 两路 UART 变体 0 error 0 warning、`parity.py` 通过、v6 boot 包 `crc32=0x718B21D6 sig=OK`；**SD 认卡与升级未上板** |
 
 ### 11.8 v1.4 增补：SD 卡文件模式（FAT32 只读，2026-12-19）
 
@@ -287,14 +287,14 @@
 | 项 | 内容 |
 | --- | --- |
 | 动机 | 现场常常只有一根 USB 线：板子的调试串口靠 USB 转串口小板，一旦线/小板不在，串口与 SD 两条通道都用不了。板上 J83 本来就能当设备口 |
-| 为什么不是 DFU | Win10/11 自带 `usbser.sys`，CDC-ACM 插上就是一个 COM 口，现成 `boot.py ota` 一行不改；DFU 要 `dfu-util` + Zadig 或 CubeProgrammer，还要另定地址映射，体积与产线成本都不值（R-OTA-20） |
+| 为什么不是 DFU | Win10/11 自带 `usbser.sys`，CDC-ACM 插上就是一个 COM 口，现成 `transfer.py ota` 一行不改；DFU 要 `dfu-util` + Zadig 或 CubeProgrammer，还要另定地址映射，体积与产线成本都不值（R-OTA-20） |
 | 硬件约束 | J83 的 D-/D+ = PB14/PB15（AF12）；`PA11/PA12` 是液晶 R4/R5 不接 USB；VBUS 感知脚 PB13 被 NAND R/B 与 WIFI_EN 占用 → `GCCFG.NOVBUSSENS=1`；只能用 OTG_HS 核 + 片内 FS PHY（`PHYSEL=0`、`FDMOD=1`、`TRDT=9`） |
 | 时钟 | `bsl_board_usb48_init()`：HSE 25 MHz → M=25/N=192/P=2/Q=4 = 48 MHz，只开 PLL、不改 `SW`；与 SD 通道的 HSI 版 PLL48 共用寄存器 → **互斥**，`usb` 只读状态 |
 | 端点与类请求 | EP0 控制 + EP1 批量双向 64 B + EP2 中断通知（恒 NAK，但描述符必须有）；类请求只实现 `SET/GET_LINE_CODING`、`SET_CONTROL_LINE_STATE`、`SEND_BREAK`，其余 STALL；VID/PID = `0483:5740` |
 | 驱动形态 | 全轮询，不开 OTG 中断、不用 DMA（恢复模式本来就是逐字节状态机）；接收环形缓冲 1 KB |
 | 复用点 | 协议零复制：`fml_ota.c` 抽出 `link_getc/link_putc/link_flush` + `fml_ota_set_link()`；擦写、CRC、验签、floor、WRP 预检、灯语、元数据切换全部沿用 |
 | CLI | `usb`（只读状态/速率/收发包）、`usbup a\|b\|boot`；失败态 `no-clock` / `wait-host` / `core` 三选一，失败会 `bsl_usb_stop()` 后回 shell；上电窗口新增 `R` 进 shell（R-OTA-21） |
-| 上位机 | `boot.py ota COMx --no-trigger`（触发已由 `usbup` 完成，不再发 `Y`/`B`） |
+| 上位机 | `transfer.py ota COMx --no-trigger`（触发已由 `usbup` 完成，不再发 `Y`/`B`） |
 | 本板三个寄存器坑 | ①`GRSTCTL.CSRST` 置 1 后永不自清（恒 `0x80000001`），一置位核心就锁死 → 不写它，用系统复位态；②`RXFFLSH/TXFFLSH` 同样可能挂住 → 清 FIFO 降级为"尽力而为"20 ms；③`GCCFG.PWRDWN=1` 在本板是掉电 → 必须清 0 |
 | 体积 | USB 代码约 2.5 KB；同时把全工程从 `-O2` 改 `-Os`（boot 无性能要求），`boot.bin` 从 26076 B 变为 **26732 B（81.7%）**，余约 6 KB |
 | 验证 | 台架实机跑通：HSE→48 MHz、OTG 核初始化、`usb` 状态、`usbup a\|b` 的 `wait-host` 超时返回、失败收摊、随后启动链与 runtime 心跳正常。**PC 侧枚举成 COM 口 + 整包 YMODEM 传输未验**（J83 未连 PC） |
@@ -307,7 +307,7 @@
 | 新分区 | 运行区 S0–S3 = 64 KB（`0x08000000`）、暂存区 S4 = 64 KB（`0x08010000`）、A 槽 S5–S7 = 384 KB（`0x08020000`，payload `0x08020080`）、B 槽 S8–S11 = 512 KB 不变 |
 | 代价与保命槽 | A 槽 448 → 384 KB（当前 app 24.8 KB，余量充足）；B 槽一个字节没动，旧 B 镜像始终可启动，是这次重排的兜底 |
 | 必须跟改的代码 | ①`fml_bootota.c` 的 RAM 搬运器擦除循环由硬编码"2 个扇区"改成 `FML_BOOT_RUN_SECTOR_FIRST..LAST`——否则 S2/S3 不擦，新 boot 写下去就是半成品；②`bsl_flash.c` 三处 WRP 判定原来 `OPTCR & 掩码` 后与 `0x3/0xF/0xC` 比，实际比的是 bit4..7（恒 0），**永远报"已保护"**，改为 `(OPTCR >> 16) & 0x1F` |
-| 工具链跟随 | `boot.py` 的 `pack`/`flash`/`protect`/`provision`/`parity`/`build` 子命令（`parity` 新增扇区尺寸与起始地址自洽校验；`build` 体积断言 32→64 KB）；runtime 的 `BSL_VTOR_BASE`、两个 .ld、Makefile 参数与 `boot.py flash` 同步到 `0x08020080` |
+| 工具链跟随 | `boot/scripts/` 下的 `build.py`、`pack.py`、`flash.py`、`secure.py`、`parity.py` 各自独立（`parity` 新增扇区尺寸与起始地址自洽校验；`build` 体积断言 32→64 KB）；runtime 的 `BSL_VTOR_BASE`、两个 .ld、Makefile 参数与 `runtime/scripts/flash.ps1` 同步到 `0x08020080` |
 | 新增命令 | `bootpend`：暂存区已有合法 boot 包时置 pending 并复位。串口 YMODEM 的接收态只维持几秒的 `C` 握手，上位机跨进程接力必然错过（实测连败 4 次，`[ota] timeout waiting for sender`），这条命令让 SWD/SD 直写 S4 之后能立刻收尾 |
 | 验证 | 上板实测链路：运行区 v1.10 → SWD 写 v1.11 整包到 S4（`verified 27280 bytes`）→ `bootpend` → `copying 27148 bytes from stage to run area` → 重启 banner `v1.11` → `run area already updated, clear pending` → 跳 A 槽、runtime 心跳正常；`info` 显示 A/B 两槽均 `v9 ... sig=ok` |
 | 体积 | boot `text 27132 B` / `boot.bin 27148 B`，占 64 KB 运行区的 **41.4%**（余约 38 KB） |

@@ -4,7 +4,7 @@
  *
  * 定位：给 boot 的恢复模式加一条"只插一根 USB 线"的升级通道。
  *   CDC-ACM 而不是 DFU/GUI 工具：Windows 10/11 对标准 CDC 设备自带 usbser，
- *   插上就是一个 COM 口，现成的 scripts/boot.py ota 一行不用改就能用。
+ *   插上就是一个 COM 口，现成的 scripts/transfer.py ota 一行不用改就能用。
  *
  * 板级事实（见 bsl_usb_regs.h 头注释）：
  *   PB14/PB15（AF12 USB_OTG_HS_DM/DP）+ OTG_HS 核的片内全速 PHY。
