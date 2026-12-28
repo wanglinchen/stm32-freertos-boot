@@ -41,7 +41,7 @@ void bsl_flash_read(uint32_t addr, uint8_t *dst, uint32_t len);
  * @brief 查 boot 自身所在区（S0-S4 = 跳板 + 两个副本）是否已被写保护。
  * @return 1 = 五扇区全部受保护，0 = 未保护或部分保护
  * @note  只读 OPTCR，不修改选项字节：boot 若自己去写选项字节，一旦写错就会
- *        把自己永久锁成只读。真正的加固由 scripts/protect.ps1 经调试口执行。
+ *        把自己永久锁成只读。真正的加固由 scripts/boot.py protect 经调试口执行。
  *
  * v1.12 起 S0-S4 的语义是"跳板 S0 + boot A S1-S3 + boot B S4"。
  * boot 自更新只写非活动副本，所以"全保护"必然收不了包——

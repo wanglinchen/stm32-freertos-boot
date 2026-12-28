@@ -63,7 +63,7 @@ static void boot_package_hold(void)
 {
     boot_ind_transfer();
     bsl_uart_puts("[boot] boot-upgrade: receiving boot package into inactive copy\r\n");
-    bsl_uart_puts("[boot] boot-upgrade: run scripts/ota-send.ps1 -Port COM5 -Target boot\r\n");
+    bsl_uart_puts("[boot] boot-upgrade: run scripts/boot.py ota COM5 -t boot\r\n");
 
     const int rc = fml_bootota_receive(boot_log_ota_progress);
     if (rc == 0) {
@@ -91,7 +91,7 @@ static void app_package_hold(uint8_t slot)
     bsl_uart_puts("\r\n");
     bsl_uart_puts((fml_ota_link() == FML_OTA_LINK_USB)
                       ? "[boot] send the package to the usb COM port\r\n"
-                      : "[boot] run scripts/ota-send.ps1 -Port COMx to start\r\n");
+                      : "[boot] run scripts/boot.py ota COMx to start\r\n");
 
     const int rc = fml_ota_receive_slot(slot, boot_log_ota_progress);
 

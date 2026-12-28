@@ -8,10 +8,10 @@
  *   代价是重复代码，收益是"boot 编译挂了，跳板仍然编得出来、仍然能验"。
  *
  * 构建与产物：
- *   .\scripts\build.ps1 -Slot s0   ->  build\boot-s0.bin（首 8 字节 = MSP + Reset）
- *   本文件虽与 boot 源码同在 apl\ 下，但不在 scripts\build.ps1 的 $Sources 列表里，
+ *   python scripts\boot.py build s0   ->  build\boot-s0.bin（首 8 字节 = MSP + Reset）
+ *   本文件虽与 boot 源码同在 apl\ 下，但不在 scripts\boot.py 的 SOURCES 列表里，
  *   不参与副本 A/B 的编译；它只由 -Slot s0 单独编译、按 hal\stm32f429.ld 链接。
- *   烧写走 scripts\flash.ps1（-Mode jumper 或 -Mode migrate），写入后由 WRP 冻结。
+ *   烧写走 scripts\boot.py flash jump（jumper）或 flash migrate，写入后由 WRP 冻结。
  *
  * 原型形态（JUMPER_PROTO=1，跑 RAM、副本用 S4/S11）只作历史保留，构建链不再产出：
  * 六种决策场景已在真板验完，正式版已进 S0 冻结。

@@ -4,10 +4,10 @@
  *
  * 传整包而不是裸 .bin（v1.5 起的变化）：
  *   签名必须由上位机在打包时产生，boot 自己算签名等于自己给自己开证明。
- *   所以串口传的字节流就是 mkupdate.py 打出来的 update.bin，
+ *   所以串口传的字节流就是 boot.py pack 打出来的 update.bin，
  *   boot 只负责落盘 + 校验（CRC32 + HMAC-SHA256），不再自行构造镜像头。
  *
- * 上位机包头约定（本工程自定义，见 scripts/ota-send.ps1）：
+ * 上位机包头约定（本工程自定义，见 scripts/boot.py ota）：
  *   块 0 数据 = "<文件名>\0<size> <img_ver> <build_id>\0"
  *   其中 size 必须等于整包字节数；标准 sz 发的 "<name>\0<size> <mtime>" 也能解析。
  *

@@ -24,7 +24,7 @@
  *   4. 跳转前 btry+1 并落盘——必须先落盘再跳，否则跳进坏镜像后这次尝试不会被记住。
  *
  * 启动安全约定（REQ-SAFE-001）：
- *   - boot 自己不写选项字节：S0-S4 写保护由 scripts/protect.ps1 经调试口设置；
+ *   - boot 自己不写选项字节：S0-S4 写保护由 scripts/boot.py protect 经调试口设置；
  *   - boot 正常运行路径不启用 IWDG（一旦启动无法关闭）；只有故障驻留环才启动，见 bsl_wdt.c；
  *   - 先读 RCC_CSR 复位标志并打印、随后清除。
  */

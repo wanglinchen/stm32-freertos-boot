@@ -14,9 +14,9 @@
 >   （共用同一份 `stm32f429.ld`，按两个基址各传一组 `--defsym`），产 `boot-a.bin` 与 `boot-b.bin`（当前各 29812 B）。
 >   这是本方案里唯一在原型阶段没暴露出来的必要改动：副本在原位执行，
 >   向量表与字面池全是绝对地址，一份 bin 装不进两个副本。
-> - 脚本：`build.ps1 -Slot a|b`、`pack.ps1 -Target boot -Slot a|b`、
->   `flash.ps1 -Mode migrate|jumper|boota|bootb`（`-Mode boot` 已拒绝）、
->   `protect.ps1 -Action jumper`、`check_parity.py` 加 ld ORIGIN/LENGTH 断言。
+> - 脚本：`boot.py build a|b`、`boot.py pack -t boot -s a|b`、
+>   `boot.py flash migrate|jumper|boota|bootb`（`boot` 已拒绝）、
+>   `boot.py protect jumper`、`boot.py parity` 加 ld ORIGIN/LENGTH 断言。
 > - 包在卡上仍只叫一个 `BOOT.BIN`：`sdupdate boot` 先读包头，
 >   按包内 Reset 落在哪个副本决定写哪一份；**落在当前正在运行的那份会被拒绝**
 >   （`FML_SD_ERR_ACTIVE`），提示换另一份包。这解决"用户不知道该拷 A 还是 B"的问题。
@@ -66,7 +66,7 @@
 | S5–S7 | `0x08020000`–`0x0807FFFF` | 384 KB | runtime A | `0x08020080` | 不变 |
 | S8–S11 | `0x08080000`–`0x080FFFFF` | 512 KB | runtime B | `0x08080080` | 不变 |
 
-三条几何约束，都要进 `check_parity.py`：
+三条几何约束，都要进 `boot.py parity`：
 
 - 跳板必须**独占整个 S0**。不能"跳板占 4 KB、boot A 从 `0x08001000` 起"——
   F4 的擦除单位是整扇区，擦 boot A 会把跳板一起擦掉。
@@ -74,7 +74,7 @@
 - boot A 只有 48 KB，是新的硬上限。当前 boot-a.bin 29812 B（29.1 KB），余 18.8 KB；
   构建时断言 `size(boot-a.bin) ≤ 48K−128`。
 
-boot 副本和 runtime A/B 一样是**带 128 B 头的包**（`mkupdate.py` 格式不变），
+boot 副本和 runtime A/B 一样是**带 128 B 头的包**（`boot.py pack` 格式不变），
 头部 128 B 存在副本基址，payload 从基址 +0x80 开始，所以镜像的链接地址是
 `0x08004080` / `0x08010080`，不是基址。`boot-a.bin` @`0x08004000`、`boot-b.bin` @`0x08010000` 是"写到哪"，
 链接时传给 `stm32f429.ld` 的 `__FLASH_ORIGIN` 是"链到哪"，两者差 128 B。向量表、字面池全是绝对地址，两份不能互烧。
@@ -169,8 +169,8 @@ runtime 崩溃与 boot 无关，走 app 侧自己的 `btry`（`fml_meta`），�
 - 原型跑在 RAM 时，`VTOR` 仍是 boot 的值、`.bss` 由 `reset_handler` 自己清；正式版进 Flash 后这段逻辑不变。
 
 复现（历史）：原型形态已不在构建链里——`apl/main.c` 仍保留 `JUMPER_PROTO=1` 分支，
-但 `scripts/build.ps1 -Slot s0` 只产正式形态，原 `proto.ps1` 与 RAM 链接脚本已随原型阶段结束删除。
-（当时流程：`build.ps1 -Real` 之外再用 RAM 形态 → `proto.ps1 -Action setup` → `-Action demo` → `-Action clean`。）
+但 `scripts/boot.py build s0` 只产正式形态，原 `proto.ps1` 与 RAM 链接脚本已随原型阶段结束删除。
+（当时流程：`boot.py build` 之外再用 RAM 形态 → `proto.ps1 -Action setup` → `-Action demo` → `-Action clean`。）
 
 ## 5. EEPROM 记录
 
@@ -200,7 +200,7 @@ u16 rsvd
 
 `0xD0` 的 boot-pending **删掉**：新方案里"新副本已写、记录未切"不需要额外标记——
 跳板按"记录优先、版本兜底"就能选对，多一个状态只多一个掉电点。
-（`check_parity.py` 里 boot-pending 的重叠与越界检查随之改为检查 boot 槽记录。）
+（`boot.py parity` 里 boot-pending 的重叠与越界检查随之改为检查 boot 槽记录。）
 
 ## 6. 升级流程（与现有实现的差异）
 
@@ -244,7 +244,7 @@ u16 rsvd
 
 旧 boot 不认识新布局，因此这不是 OTA，是一次 SWD 重刷。顺序刻意设计成"每一步之后板子都能启动"：
 
-**一条命令**：`.\scripts\flash.ps1 -Mode migrate`（顺序 **副本 B → 跳板 → 副本 A**，每步 `verify`，
+**一条命令**：`.\scripts\boot.py flash migrate`（顺序 **副本 B → 跳板 → 副本 A**，每步 `verify`，
 不碰 app 槽、不 mass_erase）。这个顺序让迁移本身也掉电安全：
 
 - 写副本 B（S4）：旧布局里 S4 是空闲暂存区，写它不影响正在跑的旧 boot，掉电只是白写。
@@ -263,18 +263,18 @@ u16 rsvd
 4. 烧 **boot B** 到 `0x08010000`（`boot_update_b.bin`，整包含 128 B 头）。S4 在旧布局里空闲，写入无害。
 5. SWD 读回 `0x08010000` 校验，确认副本 B 是好的——它是第 6 步之后唯一能跑的东西。
 6. 烧 **跳板** 到 `0x08000000`。跳板落地的瞬间板子就能启动，且必然选 B。
-   跳板是 `scripts\build.ps1 -Slot s0` 的产物 `build\boot-s0.bin`，首 8 字节 = 向量表（MSP `0x20020000` + Reset）；
-   没有向量表的镜像**绝不能烧进 S0**（`flash.ps1` 的 `Assert-Jumper` 会拦）。
+   跳板是 `scripts\boot.py build s0` 的产物 `build\boot-s0.bin`，首 8 字节 = 向量表（MSP `0x20020000` + Reset）；
+   没有向量表的镜像**绝不能烧进 S0**（`boot.py flash` 的 `Assert-Jumper` 会拦）。
 7. 烧 **boot A** 到 `0x08004000`（`boot_update_a.bin`），读回校验。此后跳板按版本号/记录选 A。
 8. 清 EEPROM 的 boot 槽记录（`bootclear`）。旧记录格式不同，会被 magic/CRC 挡掉，
    跳板走"记录无效→按版本号选"分支，也能启动，但显式清掉更干净。
 9. 复位，确认：跳板打印 `pick A`，boot banner 出现，`bootinfo` 显示 `active: A (no record...)`。
 
 第 6 步是唯一"烧完就不可回头"的动作，之前必须完成第 5 步的读回校验。
-S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先跑通再锁，
+S0 的 WRP 在第 6 步之后单独使能（`boot.py protect jumper`，先跑通再锁，
 避免"锁了才发现跳板有问题"）。
 
-**回退到 v1.11**：`-Action disable` 后用 v1.11 的 `flash.ps1 -Mode all`（旧脚本在 git 历史里），
+**回退到 v1.11**：`-Action disable` 后用 v1.11 的 `boot.py flash all`（旧脚本在 git 历史里），
 或直接 SWD 烧旧 `boot.bin` 到 `0x08000000` + mass_erase。旧固件不认识新布局，反向也要重刷。
 
 ## 9. 改动清单
@@ -283,35 +283,35 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
 | --- | --- | --- |
 | `boot/fml/fml_image.h` | 新增 `FML_JUMPER_BASE/SIZE`、`FML_BOOT_A_BASE/SIZE/SECTOR_*`、`FML_BOOT_B_*`；删 `FML_BOOT_STAGE_*` 与 `FML_BOOT_RUN_*` | 已做 |
 | `boot/fml/fml_bootslot.h/.c` | 新增：boot 槽记录双副本，骨架抄 `fml_meta.c` | 已做 |
-| `boot/apl/main.c` + `boot/hal/stm32f429.ld` | `apl/main.c`（跳板全部代码，不 include boot 任何头，不在 build.ps1 的 `$Sources` 里）/ `hal/stm32f429.ld`（ORIGIN `0x08000000`，LENGTH 16K，`.isr_vector` 在最前）；构建入口在 `boot/scripts/build.ps1 -Slot s0`，产物 `build/boot-s0.bin` | 已做（`g_isr_vector` 提供 16 项向量表，构建自带 MSP/Reset 自检） |
+| `boot/apl/main.c` + `boot/hal/stm32f429.ld` | `apl/main.c`（跳板全部代码，不 include boot 任何头，不在 boot.py 的 `SOURCES` 里）/ `hal/stm32f429.ld`（ORIGIN `0x08000000`，LENGTH 16K，`.isr_vector` 在最前）；构建入口在 `boot/scripts/boot.py build s0`，产物 `build/boot-s0.bin` | 已做（`g_isr_vector` 提供 16 项向量表，构建自带 MSP/Reset 自检） |
 | `boot/fml/fml_bootota.c` | `receive` 目标改非活动副本；删 `boot_guard` 与 `copy_ram`、pending 三件套 | 已做 |
 | `boot/hal/stm32f429.ld`（`-Slot a`） | `--defsym` 的 ORIGIN `0x08004080`（不是 `0x08004000`，前面 128 B 是副本头），LENGTH 48K−128 | 已做 |
 | 同上（`-Slot b`） | 不再单独成文件：与 A 只差 `--defsym` 的 ORIGIN `0x08010080` / LENGTH 64K−128 | 已做 |
 | `boot/apl/`（CLI） | `bootinfo` 显示两份副本 + 记录；`bootup` 写非活动副本；`bootpend` 删除；`bootclear` 改为清 boot 槽记录 | 已做 |
 | `boot/apl/boot_main.c` | `boot_guard` 调用点改为 `fml_bootslot_clear_btry()` | 已做 |
 | `boot/bsl/bsl_flash.c` | 三个 `wrp_*` 合成 `bsl_flash_wrp_boot_region()`（S0-S4 全保护判定） | 已做 |
-| `boot/scripts/build.ps1` | `-Slot a\|b\|both`，按副本分别链接、分别限长，末尾对两份包做一致性检查 | 已做 |
-| `boot/scripts/pack.ps1` | `-Target boot -Slot a\|b` 出 `boot_update_a.bin` / `boot_update_b.bin` | 已做 |
-| `boot/scripts/flash.ps1` | `-Mode migrate\|jumper\|boota\|bootb`；`-Mode boot` 直接抛错（旧命令会错位 128 B）；`migrate` 顺序 B→跳板→A，要求两份包齐全 | 已做 |
-| `boot/scripts/protect.ps1` | `-Action jumper`：只保护 S0；顺手修掉旧的 OPTCR 计算缺陷（AND 会把 RDP 一起清零） | 已做 |
-| `boot/scripts/mkupdate.py` | boot 包向量判定改"任一副本 payload 区间" | 已做 |
-| `boot/scripts/check_parity.py` | 分区断言改五段首尾相接；EEPROM 断言改 boot 槽记录；新增 ld ORIGIN/LENGTH 与头文件的一致性断言 | 已做 |
+| `boot/scripts/boot.py build` | 位置参数 `a\|b\|both\|s0`，按副本分别链接、分别限长，末尾对两份包做一致性检查 | 已做 |
+| `boot/scripts/boot.py pack` | `-t boot -s a\|b` 出 `boot_update_a.bin` / `boot_update_b.bin` | 已做 |
+| `boot/scripts/boot.py flash` | 子命令参数 `migrate\|jumper\|boota\|bootb`；`boot` 直接抛错（旧命令会错位 128 B）；`migrate` 顺序 B→跳板→A，要求两份包齐全 | 已做 |
+| `boot/scripts/boot.py protect` | `jumper` 档：只保护 S0；顺手修掉旧的 OPTCR 计算缺陷（AND 会把 RDP 一起清零） | 已做 |
+| `boot/scripts/boot.py pack` | boot 包向量判定改"任一副本 payload 区间" | 已做 |
+| `boot/scripts/boot.py parity` | 分区断言改五段首尾相接；EEPROM 断言改 boot 槽记录；新增 ld ORIGIN/LENGTH 与头文件的一致性断言 | 已做 |
 | `boot/docs/reqs/bootloader-features.xlsx` | 新增/改写相关条目 | 已做 |
 | `docs/arch/01-partition-and-image.md` | 按新分区表更新 | 已同步 |
 
-包格式（128 B 头）、`mkupdate.py` 的头结构、签名方案全部不变——**这次只改布局，不改格式**。
+包格式（128 B 头）、`boot.py pack` 的头结构、签名方案全部不变——**这次只改布局，不改格式**。
 
 ## 10. 验证
 
 静态（已通过，每次构建自动跑）：
 
-- `python boot\scripts\check_parity.py`：五段首尾相接、扇区与地址自洽、EEPROM 记录不重叠不越界、
-  boot 槽记录 8 B 页对齐、**`build.ps1` 传给 `stm32f429.ld` 的 ORIGIN/LENGTH 与 `fml_image.h` 一致**。
-- 链接期：`boot-a.bin ≤ 48 KB−128`、`boot-b.bin ≤ 64 KB−128`（超限由 `build.ps1` 判死）。
+- `python boot\scripts\boot.py parity`：五段首尾相接、扇区与地址自洽、EEPROM 记录不重叠不越界、
+  boot 槽记录 8 B 页对齐、**`boot.py build` 传给 `stm32f429.ld` 的 ORIGIN/LENGTH 与 `fml_image.h` 一致**。
+- 链接期：`boot-a.bin ≤ 48 KB−128`、`boot-b.bin ≤ 64 KB−128`（超限由 `boot.py build` 判死）。
 - 产物核对：`boot-a.bin` / `boot-b.bin` 各 29812 B（Reset `0x08009385` / `0x08015385`）；
   `boot_update_a.bin` / `boot_update_b.bin` 各 29940 B，`mkupdate --dump` 验签通过。
   比初版 29300 B 多 512 B，全部来自 §10.1 第 4 条那个"擦除前判归属"的预检与它的提示文案。
-- 跳板：`scripts/build.ps1 -Slot s0` 收尾自检首 8 字节必须是 `0x20020000` + S0 内的 Thumb Reset。
+- 跳板：`scripts/boot.py build s0` 收尾自检首 8 字节必须是 `0x20020000` + S0 内的 Thumb Reset。
 
 ### 10.1 上板实测（2026-12-20，野火 F429 挑战者 V2 + CMSIS-DAP）
 
@@ -324,7 +324,7 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
 | T5 单副本头部损坏 | **通过** | 擦掉 S1（整段 A 头）→ `invalid (magic)` → 回退 B，板子照常启动 |
 | T6 旧记录 | **通过** | 迁移前 EEPROM 里的旧 boot-pending 格式被 magic/CRC 挡掉，跳板走"记录无效"分支 |
 | boot 自更新（写非活动副本） | **通过** | 跑在 A 时串口推送 B 包：`target copy B @0x08010000 (active is A)` → `done: v15 crc/sig ok` → `new copy committed, rebooting` → 跳板 `B v15` → `pick B`，**A 全程未被擦** |
-| WRP jumper 档 | **通过** | `protect.ps1 -Action jumper` → 新会话复查 `nWRP[4:0]=0x1E`；此后 `-Mode jumper` 烧 S0 失败（WRPERR），`-Mode boota` 仍成功 |
+| WRP jumper 档 | **通过** | `boot.py protect jumper` → 新会话复查 `nWRP[4:0]=0x1E`；此后 `-Mode jumper` 烧 S0 失败（WRPERR），`-Mode boota` 仍成功 |
 | 恢复模式 CLI | **通过** | `bootinfo` 正确显示 active + 两份副本的 v/crc/sig；`sig` 列出四个镜像；`bootclear` 清记录 |
 | T7 拿错副本的包 | **通过** | 跑在 A 上推 A 包：`[ota] reject: package is linked for the RUNNING image (reset 0x08009384), target untouched` → `failed=FML_SD_ERR_ACTIVE (-11)`；跑在 B 上推 B 包同样拒（`reset 0x08015384`）。**两次都是一个扇区都没擦** |
 | 正向回归（正确副本包） | **通过** | 跑在 B 推 A 包：`erasing A`（首块判归属之后才擦）→ `done: v19 payload=29812 crc=0xE2FA2215 sig=ok` → `copy A v19 ready` → 切记录 → 复位 `rec slot=A` → `pick A reason=1` |
@@ -339,7 +339,7 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
    永远起不来。→ 已加 `g_isr_vector[16]` + ld 的 `.isr_vector` 段 + `-Real` 产物自检。
 2. `-Real` **不隐含真跳**：`JUMPER_JUMP` 只受 `-Jump` 控制，于是正式版进 S0 后"选好副本却不跳"，
    板子停在跳板里。→ `-Real` 现在一律置 `JUMPER_JUMP=1`。
-3. `protect.ps1` **写选项字节没生效**：Tcl 里没清 OPTLOCK(bit0)，`mww OPTCR` 只写进了寄存器镜像，
+3. `boot.py protect` **写选项字节没生效**：Tcl 里没清 OPTLOCK(bit0)，`mww OPTCR` 只写进了寄存器镜像，
    同一会话读回"看起来成功"，换新会话就变回 `0x1F`。→ 写前显式清 bit0，写后检查 `FLASH_SR.WRPERR` 与目标 nWRP。
 4. **boot 自身 OTA 先擦后判**（T7 当场踩到）：块 0 里只有文件名和长度，Reset 要到首块数据才出现，
    而 `fml_ota` 原来在块 0 之后就擦目标副本。于是一个"给正在运行的那份链接的包"会先把**唯一备份副本**
@@ -348,12 +348,12 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
    落在两个区间之外拒 `-8`，两种都**一个字节都不擦**；SD 路径本来就是这个语义，现在三条链路一致。
 
 生产/调试的差异：跳板的产物名当时从 `jumper.bin` 分出原型版（现统一为 `build/boot-s0.bin`，原型形态已移除），
-`flash.ps1 -Mode migrate` 顺序改为 **副本 B → 跳板 → 副本 A**（见 §8），迁移过程本身掉电安全。
+`boot.py flash migrate` 顺序改为 **副本 B → 跳板 → 副本 A**（见 §8），迁移过程本身掉电安全。
 
 ## 11. 风险与取舍
 
 - **跳板冻结**：S0 开 WRP 后跳板不可改，所以顺序是"先跑通 T1、T1b、T3、T5、T6，再
-  `protect.ps1 -Action jumper` 上锁"——这两步都在 2026-12-20 完成了。剩下的 T2/T4/T7
+  `boot.py protect jumper` 上锁"——这两步都在 2026-12-20 完成了。剩下的 T2/T4/T7
   **不需要改跳板一行代码**，在已锁档下就能做：
   - T2：往 Slot A 烧一个起不来的 runtime，让 boot 的 `btry` 连累三次后回退到 B；
   - T4：同时擦掉 A、B，确认跳板停机并打印两份副本各自的失败原因（S0 不在破坏范围内，

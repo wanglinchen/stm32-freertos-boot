@@ -78,8 +78,8 @@ IWDG 只在故障态启动（软件启动后无法关闭）：boot 正常运行�
 4. 代价：S0 整段 16 KB 让给跳板，boot 单副本从 64 KB 降到 48 KB（A 是硬上限），
    且产物从 1 个变 3 个。
 
-`check_parity.py` 守三条几何约束：跳板独占整个 S0、三段首尾相接、
-链接地址（`build.ps1` 的 `--defsym`）与 `fml_image.h` 声明一致，`check_parity.py` 逐项核。
+`boot.py parity` 守三条几何约束：跳板独占整个 S0、三段首尾相接、
+链接地址（`boot.py build` 的 `--defsym`）与 `fml_image.h` 声明一致，`boot.py parity` 逐项核。
 
 每段前 128 B 是升级包头，payload 紧跟其后——`SCB->VTOR` 要求向量表 128 字节对齐，
 把头放在 payload 之前正好满足。
@@ -87,7 +87,7 @@ IWDG 只在故障态启动（软件启动后无法关闭）：boot 正常运行�
 **槽与镜像不能互换，boot 副本同理**：所有镜像链接基址各不相同
 （`0x08004080` / `0x08010080` / `0x08020080` / `0x08080080`），向量表与字面池里全是绝对地址。
 boot 因此要按两个基址各链一遍（共用同一份 `stm32f429.ld`，按两个基址各传一组 `--defsym`），
-`pack.ps1 -Target boot -Slot a|b` 出两个包；收包时 boot 会验 Reset 是否落在**目标副本自己的**
+`boot.py pack -t boot -s a|b` 出两个包；收包时 boot 会验 Reset 是否落在**目标副本自己的**
 payload 区间内，拿错副本的包当场被拒。
 
 ## 3. 升级包格式（hdr v2，带签名）
@@ -132,13 +132,13 @@ payload 区间内，拿错副本的包当场被拒。
   `build_id` 全在签名里，改任何一个字段都会验签失败——否则攻击者可以改版本号绕过防降级，
   或改 CRC 让坏包通过。
 - 密钥唯一来源：`fml/fml_sign_key.h` 的 `k_fml_sign_key[32]`（**开发用示例值，量产必须更换**）。
-  上位机 `scripts/mkupdate.py` 用正则**直接解析该头文件的字节**再签名，不另存一份密钥，
+  上位机 `scripts/boot.py pack` 用正则**直接解析该头文件的字节**再签名，不另存一份密钥，
   从根上避免"打包端和 boot 端密钥不一致"这种只能靠现象反推的故障。
 - 选 HMAC 而不是 ECDSA/RSA 的理由：F429 上用纯 C 跑 ECDSA P-256 验签要几十毫秒 + 十几 KB
   代码，而本产品的威胁模型是"串口/USB 能被别人摸到"，不是"攻击者能读走固件里的密钥"。
   对称方案的代价是密钥在固件里可被读出——所以它防的是**伪造包**，不是**提取密钥**；
   真要防后者得上 RDP + 安全启动，见 §10。
-- 降级配置：`build.ps1`/`Makefile` 可传 `-DFML_SIGN_REQUIRE=0` 临时放行未签名包（仅调试用），
+- 降级配置：`boot.py build`/`Makefile` 可传 `-DFML_SIGN_REQUIRE=0` 临时放行未签名包（仅调试用），
   默认值是 1。
 
 
@@ -156,7 +156,7 @@ AT24C02 @ I2C1（SCL=PB6 / SDA=PB7，地址 0x50，256 B，页 8 B）。
 - 写完立刻回读比对，内容不对就报错（地址错位/器件异常只有回读才看得见）；
 - 两份都无效时 boot 退化为"只用 A 槽、不做回滚"——EEPROM 没焊也必须能启动。
 
-AT24C02 的 256 B 在 v1.5 已排满，四块区域互不重叠，由 `scripts/check_parity.py` 与
+AT24C02 的 256 B 在 v1.5 已排满，四块区域互不重叠，由 `scripts/boot.py parity` 与
 runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 
 | 区域 | 起始 | 长度 | 用途 |
@@ -230,7 +230,7 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 
 ### 6.1 串口升级（YMODEM-1K）
 
-- 通道：**USART3 可切换**。默认 USART1（PA9/PA10），`build.ps1 -Uart 3` 构建的固件用 USART3（PC10/PC11，
+- 通道：**USART3 可切换**。默认 USART1（PA9/PA10），把 `bsl_board.h` 的 `BSL_LOG_UART` 改成 3 再 `boot.py build`，固件用 USART3（PC10/PC11，
   AF7）。PC10/PC11 是 SDIO 的 D2/D3，本板 SD 卡只跑 1 位模式（只用 D0），所以 **USART3 与 SD 卡可以同时用**；
   只有把 SD 改成 4 位模式才会撞车。波特率固定 115200 8N1，与日志同一路。
 - 切换点只有一处：`bsl/bsl_board.h` 的 `BSL_LOG_UART`（1 或 3），`bsl_uart.c` 按它选外设/引脚/时钟，
@@ -254,18 +254,18 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
   不因一次抖动就退出升级。
 - 失败处理：原槽镜像仍在就直接跳回去，不让板子留在升级态；两槽都没有才进恢复模式。
 
-上位机脚本 `scripts/ota-send.ps1`（Windows 原生 `System.IO.Ports.SerialPort`，不需要装 pyserial）：
+上位机脚本 `scripts/boot.py ota`（Windows 原生 `System.IO.Ports.SerialPort`，不需要装 pyserial）：
 
 > 串口 YMODEM 只是**调试/救急通道**，产品交付只走 USB 与 SD（见 §6.0 的通道表）。
 > 数据口是 USART3（向 `boot_cli` 打 `Y`/`B` 走控制台 USART1，收包走 USART3）。
 
 ```powershell
 # app 升级：先点脚本，再按 RESET（脚本会连发 3 s 的 'Y' 撞那个 400 ms 窗口）
-.\scripts\ota-send.ps1 -Port COM5 -Bin ..\
+.\scripts\boot.py ota COM5 -b ..\
 # 写 B 槽的镜像（链接在 0x08080080）
-.\scripts\ota-send.ps1 -Port COM5 -Bin ..\
+.\scripts\boot.py ota COM5 -b ..\
 # boot 自身升级：-Target boot 会改发 'B'，-Slot 选要写哪个副本（默认非活动副本）
-.\scripts\ota-send.ps1 -Port COM5 -Target boot -Slot b
+.\scripts\boot.py ota COM5 -t boot
 ```
 
 `-Bin` 现在可以省略（按 `-Target` 取默认包），报错文案也从"COM 口没响应"变成了
@@ -285,8 +285,8 @@ runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 而 exFAT 要多写一套目录项与簇位图，收益只是"大于 32 GB 的卡能直接拷"，不值这个预算。
 
 裸块回退沿用 v1.6 的约定（`FML_SD_PKG_LBA`，当前 **1024**，即 512 KB 偏移）。这个值的真源是
-`boot/project/boot_defconfig`：固件编译时由 `build.ps1` 转成 `-D` 编进去，`sdcard.ps1` 写卡时
-也从同一文件读，两边不可能各写一个数；显式 `-Lba` 与它不一致会被脚本当场拒绝（固件只读那一个位置）。
+`boot/project/boot_defconfig`：固件编译时由 `boot.py build` 转成 `-D` 编进去，`boot.py sdcard` 写卡时
+也从同一文件读，两边不可能各写一个数；显式 `--lba` 与它不一致会被脚本当场拒绝（固件只读那一个位置）。
 
 | 偏移 | 内容 |
 | --- | --- |
@@ -302,8 +302,8 @@ Copy-Item build\boot_update_a.bin E:\BOOT.BIN   # 交给 A 副本设备；目标
 Copy-Item build\boot_update_b.bin E:\BOOT.BIN   # 交给 B 副本设备
 
 # B. 裸块模式：仓库自带脚本，先 -List 认盘、默认只 -DryRun，真写要 -Yes + 管理员
-boot\scripts\sdcard.ps1 -List
-boot\scripts\sdcard.ps1 -Disk 2 -Bin ..\
+boot\scripts\boot.py sdcard --list
+boot\scripts\boot.py sdcard -d 2 -b ..\
 # 等效裸命令（\\.\PhysicalDriveN 是物理盘，写错盘会毁数据）
 dd if=..\
 ```
@@ -359,7 +359,7 @@ sdupdate boot           # 写 boot 的非活动副本（按包内 Reset 自动�
 
 | 方案 | 上位机要什么 | 结论 |
 | --- | --- | --- |
-| **CDC-ACM**（采用） | Win10/11 自带 `usbser.sys`，插上就是一个 COM 口，现成 `scripts/ota-send.ps1` 一行不改 | ✅ |
+| **CDC-ACM**（采用） | Win10/11 自带 `usbser.sys`，插上就是一个 COM 口，现成 `scripts/boot.py ota` 一行不改 | ✅ |
 | DFU | 要装 `dfu-util` + Zadig 换驱动，或 STM32CubeProgrammer；还要另定地址映射 | ❌ 预算和体积都不值 |
 
 硬件事实（来自原理图与参考工程，**不是猜的**）：
@@ -401,7 +401,7 @@ boot> usbup a          # 也支持 b / boot；boot 目标写非活动副本后�
 [usb] starting cdc device (48 mhz from hse) ...
 [usb] enumerated: host shows a new COM port
 # 3) 在 PC 上找到新增的 COM 口，发包（-NoTrigger：触发已由 usbup 完成，不再发 'Y'）
-.\scripts\ota-send.ps1 -Port COM7 -NoTrigger
+.\scripts\boot.py ota COM7 --no-trigger
 ```
 
 `usbup` 的失败态是可执行的：`no-clock`（HSE 没起）/ `wait-host`（线没插）/ `core`（核没响应），
@@ -432,7 +432,7 @@ boot> usbup a          # 也支持 b / boot；boot 目标写非活动副本后�
 
 细节与验收见 `docs/reqs/boot-safety.md`（REQ-SAFE-001）：
 
-1. **boot 区写保护**：`scripts/protect.ps1` 三个档位——
+1. **boot 区写保护**：`scripts/boot.py protect` 三个档位——
    `-Action enable` 保护 S0-S4（app 跑飞误擦 boot 会得到 `WRPERR`，但 boot OTA 也一起废掉）；
    `-Action jumper` 只保护跳板 S0（**量产推荐**：跳板冻结、两个副本仍可 OTA）；
    `-Action disable` 解除。boot 自己不修改选项字节，只在启动时读 OPTCR 报一句状态：
@@ -460,7 +460,7 @@ boot> usbup a          # 也支持 b / boot；boot 目标写非活动副本后�
 
 runtime 崩溃时把现场写进 EEPROM，boot 下次上电打印出来，解决"复位后只剩 `reset cause: iwdg`"。
 
-- 位置：EEPROM **0xE0** 起 32 B（与元数据 0x00/0x80 不重叠，`scripts/check_parity.py` 守门）。
+- 位置：EEPROM **0xE0** 起 32 B（与元数据 0x00/0x80 不重叠，`scripts/boot.py parity` 守门）。
 - 字段：`magic | kind | slot | count | pc | lr | cfsr | hfsr | rsvd | crc16`；CRC16-CCITT 覆盖前 28 B。
 - `kind` 0–8：HardFault / MemManage / BusFault / UsageFault / Assert / Panic / IRQ / Stack / Heap。
 - 写入方：runtime `apl/main/app_panic.c` 实现 `osl_panic_hook()`，写完记录 → 排空串口 → `HAL_NVIC_SystemReset()`。
@@ -607,7 +607,7 @@ v1.10 及以前的 floor 只在**启动选槽**时生效：降级包能一路传
 
 - 只对 **app 槽**生效（`fml_ota_target_t.check_floor = 1`，由 `fml_ota_target_from_slot()` 置位）。
   boot 副本的目标置 0：boot 包与 app 是两套版本号，拿 app 的下限去卡 boot 包必然误拒。
-- 版本取块 0 的**声明值**。这个值必须与包头一致，所以 `ota-send.ps1` 改成直接从包头的
+- 版本取块 0 的**声明值**。这个值必须与包头一致，所以 `boot.py ota` 改成直接从包头的
   `img_ver@6` / `build_id@20` 读（以前默认写 `ver=1`，实际包可能是 v9——两边不一致时
   "预检"会按错的值判断）。`-Ver` 仍可强制覆盖，但会打印不一致告警。
 - `-Force`（块 0 第 4 个参数 `force=1`）跳过预检，日志打印 `warning: force=1, floor precheck skipped`。
@@ -632,8 +632,8 @@ v1.10 及以前的 floor 只在**启动选槽**时生效：降级包能一路传
 - boot 侧：`fml_sign_verify(base, payload_size)`，返回 0 通过 / -1 未签名 / -2 算法不支持 / -3 验签失败；
   内部按 512 B 分块从 Flash 流式读，不占大缓冲（boot 只有 4 KB 栈 + 无堆）。
 - 校验链：`fml_image_check` 在 CRC32 之后验签，`FML_SIGN_REQUIRE=1` 时未签名镜像返回 `-8`。
-- 打包侧：`scripts/mkupdate.py` 从 `fml_sign_key.h` 抠密钥、算 `HMAC(key, 头(sig 清零)+payload)`，
-  并把 `sig_alg=1 / sig_len=32` 写进头；`pack.ps1` 打完后**强制 `--dump` 自检**，
+- 打包侧：`scripts/boot.py pack` 从 `fml_sign_key.h` 抠密钥、算 `HMAC(key, 头(sig 清零)+payload)`，
+  并把 `sig_alg=1 / sig_len=32` 写进头；`boot.py pack` 打完后**强制 `--dump` 自检**，
   签名不对在 PC 上就失败，不会等到板子上才发现。
 - 正确性验证方式：本机没有宿主机 C 编译器，SHA-256/HMAC 用 `verify_sha.py`
   把 `fml_sha256.c` 里的 `k_k[64]` 与初始 h 抠出来，按 C 的控制流等价复刻后与
@@ -657,7 +657,7 @@ v1.10 及以前的 floor 只在**启动选槽**时生效：降级包能一路传
 - 收包：`fml_bootota_receive()` 目标 = `1 - 当前活动副本`，
   校验用 `fml_image_check_vec(base, size, &info, base+128, base+size)`——
   **Reset 必须落在目标副本自己的 payload 区间**（它就在原地执行，不搬家）。
-  boot 区被写保护（`protect.ps1 -Action enable/jumper`）时先打印明确提示再返回失败。
+  boot 区被写保护（`boot.py protect enable/jumper`）时先打印明确提示再返回失败。
 - **擦除前先判归属**（v1.12 上板发现并修的第四个缺陷）：包头 128 B 里没有 Reset，
   Reset 在整包偏移 `0x84`，只存在于数据块中。原来的顺序"块 0 → 擦 → 收包"会让一个
   **给正在运行的那份链接的包**先把唯一备份副本擦成灰、再在校验里报 `reset out of range`。
@@ -709,7 +709,7 @@ v1.10 及以前的 floor 只在**启动选槽**时生效：降级包能一路传
 | 7 | `boot_main` 第 6 步 | 只灭蓝灯就点绿灯 | 前面 boot 包升级失败点亮过红灯 → 红绿同亮，看起来像"半成功" | 跳转前 `bsl_led_all_off()` 再点绿灯 |
 
 验证（本机已完成）：两个 UART 变体均 0 error 0 warning（`text 27132 / boot.bin 27148 B`，41.4%）、
-`check_parity.py` 通过、`pack.ps1 -Target boot` 出具 `size=27148 sig=OK`；FAT32 解析器另有 host 单测（§8.9）。
+`boot.py parity` 通过、`boot.py pack -t boot` 出具 `size=27148 sig=OK`；FAT32 解析器另有 host 单测（§8.9）。
 第 1～3 条的判定改动用穷举对照表验证过：`0xFFFFFF90`、`0xFFFFFF80`、`size=0`、`size=4`
 在旧写法下"通过"、新写法下"拒绝"；`payload = 0x70000`（等于槽容量）旧写法落盘末端 `0x08080080`
 ——正好压掉槽 B 的包头，新写法拒绝。
@@ -797,9 +797,9 @@ A/B 槽逐槽验签与 CRC、选槽、跳转、runtime 侧 `VTOR` 重设、FreeR
 
 ## 9. 构建与烧录
 
-编译期可调的宏全在 `project\boot_defconfig`（一行一条 `NAME=VALUE`），`build.ps1` 读它转成
+编译期可调的宏全在 `project\boot_defconfig`（一行一条 `NAME=VALUE`），`boot.py build` 读它转成
 `-D` 传给编译器，头文件里对应项都写成 `#ifndef` 默认值 —— 所以改配置只改这一个文件，
-不用翻 bsl/fml 的头文件。`build.ps1` 对配置做三项硬校验：格式不对、宏名不在白名单（拼错）、
+不用翻 bsl/fml 的头文件。`boot.py build` 对配置做三项硬校验：格式不对、宏名不在白名单（拼错）、
 缺任何一条已知宏，都直接报错停下（缺项等于让默认值偷偷生效，比报错更危险）。
 
 | 宏 | 现值 | 含义 |
@@ -813,41 +813,41 @@ A/B 槽逐槽验签与 CRC、选槽、跳转、runtime 侧 `VTOR` 重设、FreeR
 | `FML_RECOV_MAX` | 5 | 连续进恢复模式上限，到了不再自动复位 |
 | `FML_YMD_DATA_MAX` | 1024 | YMODEM 数据段长度（1K 包） |
 | `FML_YMD_RETRY_MAX` | 10 | YMODEM 单块重传上限 |
-| `FML_SD_PKG_LBA` | 1024 | SD 卡升级包裸块起始 LBA（512 B/块）；`sdcard.ps1` 从同一处读，不会各写一个数 |
+| `FML_SD_PKG_LBA` | 1024 | SD 卡升级包裸块起始 LBA（512 B/块）；`boot.py sdcard` 从同一处读，不会各写一个数 |
 | `FML_SIGN_REQUIRE` | 1 | 必须验 HMAC-SHA256 签名；置 0 仅限产线调试 |
 
 不在这个文件里的：`JUMPER_PROTO` / `JUMPER_JUMP`（跳板形态，由 `-Slot s0` 分支钉死）、
-分区基址与长度（真源 `fml\fml_image.h`，`--defsym` 传入，`check_parity.py` 交叉核对）、
+分区基址与长度（真源 `fml\fml_image.h`，`--defsym` 传入，`boot.py parity` 交叉核对）、
 串口分工（板上接线固定）。
 
 改变默认值的后果要自己算：`FML_TRY_MAX` 与 `FML_RECOV_MAX` 影响自动恢复节奏，
-`FML_SIGN_REQUIRE=0` 等于放弃"包被篡改 / boot 刷错源"的防线（`pack.ps1` 仍在签名）。
-`build.ps1` 每次会把生效的 11 项打印在第二行，先看那行再上板。
+`FML_SIGN_REQUIRE=0` 等于放弃"包被篡改 / boot 刷错源"的防线（`boot.py pack` 仍在签名）。
+`boot.py build` 每次会把生效的 11 项打印在第二行，先看那行再上板。
 
-`FML_SD_PKG_LBA` 额外被 `check_parity.py` 卡住：它要求 defconfig 的值、`fml_sdupdate.h` 的
-`#ifndef` 默认值（host 单测用这个）、以及 `sdcard.ps1` 的取值方式（`-Lba` 默认必须为 0，
+`FML_SD_PKG_LBA` 额外被 `boot.py parity` 卡住：它要求 defconfig 的值、`fml_sdupdate.h` 的
+`#ifndef` 默认值（host 单测用这个）、以及 `boot.py` 里 `SD_LBA_DEFAULT = 0`（
 即"从 defconfig 读"）三者一致，任一处漂了都退出码 1。
 
 ```powershell
 cd boot
-.\scripts\build.ps1                                   # -> build\boot-a.bin / boot-b.bin（两份副本）
-.\scripts\build.ps1 -Slot a                           # 只出副本 A
+.\scripts\boot.py build                                   # -> build\boot-a.bin / boot-b.bin（两份副本）
+.\scripts\boot.py build a                           # 只出副本 A
 cd ..\runtime
-.\scripts\build.ps1 -Jobs 4                           # A 槽镜像 -> runtime.bin
-.\scripts\build.ps1 -Slot b -Jobs 4                   # B 槽镜像 -> runtime-b.bin
+.\scripts\boot.py build                           # A 槽镜像 -> runtime.bin
+.\scripts\boot.py build b                   # B 槽镜像 -> runtime-b.bin
 cd ..\boot
-.\scripts\pack.ps1              # A 槽包：默认取 runtime.bin      -> update.bin
-.\scripts\pack.ps1 -Slot b      # B 槽包：默认取 runtime-b.bin    -> update-b.bin
-.\scripts\pack.ps1 -Target boot -Slot a -Ver 13   # boot 副本 A 包 -> boot_update_a.bin
-.\scripts\pack.ps1 -Target boot -Slot b -Ver 13   # boot 副本 B 包 -> boot_update_b.bin
+.\scripts\boot.py pack              # A 槽包：默认取 runtime.bin      -> update.bin
+.\scripts\boot.py pack -s b      # B 槽包：默认取 runtime-b.bin    -> update-b.bin
+.\scripts\boot.py pack -t boot -s a -v 13   # boot 副本 A 包 -> boot_update_a.bin
+.\scripts\boot.py pack -t boot -s b -v 13   # boot 副本 B 包 -> boot_update_b.bin
 # 跳板（S0）：源码在 apl\main.c，由 boot 的构建脚本统一产出 -> boot-s0.bin
-.\scripts\build.ps1 -Slot s0                         # -> build\boot-s0.bin（带向量表，可烧 S0）
-.\scripts\flash.ps1 -Mode migrate -DryRun             # v1.11 -> v1.12 一次性迁移，先看命令
-.\scripts\flash.ps1 -Mode migrate                     # 副本 B -> 跳板 -> 副本 A（不动 app 槽）
-.\scripts\flash.ps1 -Mode all                         # 全片擦除 + 跳板 + 副本 A + B 槽镜像
-.\scripts\flash.ps1 -Mode jumper|boota|bootb          # 只换某一段
-.\scripts\flash.ps1 -Mode a|b                         # 只换 app 槽（0x08020000 / 0x08080000）
-.\scripts\protect.ps1 -Action query|enable|jumper|disable   # boot 区写保护
+.\scripts\boot.py build s0                         # -> build\boot-s0.bin（带向量表，可烧 S0）
+.\scripts\boot.py flash migrate --dry-run             # v1.11 -> v1.12 一次性迁移，先看命令
+.\scripts\boot.py flash migrate                     # 副本 B -> 跳板 -> 副本 A（不动 app 槽）
+.\scripts\boot.py flash all                         # 全片擦除 + 跳板 + 副本 A + B 槽镜像
+.\scripts\boot.py flash jumper|boota|bootb          # 只换某一段
+.\scripts\boot.py flash a|b                         # 只换 app 槽（0x08020000 / 0x08080000）
+.\scripts\boot.py protect query|enable|jumper|disable   # boot 区写保护
 ```
 
 `-Mode` 是 `all` / `migrate` / `jumper` / `boota` / `bootb` / `a` / `b`。
@@ -855,7 +855,7 @@ cd ..\boot
 写 A 半途掉电跳板还能退回 B，所以这一次性迁移本身是掉电安全的，代价是两份 boot 包都得先打好。
 **`-Mode boot` 已废弃并会直接报错**：`boot.bin` 现在链接在 `0x08004080`，
 烧到 `0x08000000` 会整体错位 128 B（旧脚本的习惯命令，必须拦住）。
-`pack.ps1 -Target boot` 会校验 Reset 落在任一副本的 payload 区间，防止把 app 包当 boot 包打。
+`boot.py pack -t boot` 会校验 Reset 落在任一副本的 payload 区间，防止把 app 包当 boot 包打。
 
 ### 9.1 为什么每个副本各有 2 个产物
 
@@ -874,13 +874,13 @@ cd ..\boot
 
 | 产物 | 构建命令 | 首 8 字节 | 用途 |
 |---|---|---|---|
-| `build\boot-s0.bin` | `scripts\build.ps1 -Slot s0` | `00 00 02 20` + Reset | `flash.ps1` 烧到 S0，复位后 CPU 直接从这张表取 MSP |
+| `build\boot-s0.bin` | `scripts\boot.py build s0` | `00 00 02 20` + Reset | `boot.py flash` 烧到 S0，复位后 CPU 直接从这张表取 MSP |
 
 S0 必须有向量表（`main.c` 的 `g_isr_vector`，`.isr_vector` 段固定在 `0x08000000`），
-否则复位时 CPU 会把代码字节当栈顶，芯片永远起不来。`build.ps1 -Slot s0` 收尾自检这一点，
-`flash.ps1` 的 `Assert-Jumper` 也会再拦一次。
+否则复位时 CPU 会把代码字节当栈顶，芯片永远起不来。`boot.py build s0` 收尾自检这一点，
+`boot.py flash` 的 `Assert-Jumper` 也会再拦一次。
 
-- `build.ps1` 链接成功后自动比对 `boot_update_a.bin` / `_b.bin` 的包头与对应 `boot-{a,b}.bin`：
+- `boot.py build` 链接成功后自动比对 `boot_update_a.bin` / `_b.bin` 的包头与对应 `boot-{a,b}.bin`：
   - 包头 `crc32` 与包内 payload 实测不符 → **ERROR 包自身损坏**；
   - 包头 `size`/`crc32` 与当前 bin 不符 → **WARN 包已过期**（改完代码忘了重打，拷上卡就是刷旧固件），
     并打印重打命令。
@@ -889,18 +889,18 @@ S0 必须有向量表（`main.c` 的 `g_isr_vector`，`.isr_vector` 段固定在
 标准流程是"`disable` → 烧 → `jumper`（或 `enable`）"。用 `enable`（S0-S4 全保护）会让 boot OTA 失效，
 因为两个副本都收不了包——这正是 `jumper` 档存在的理由。
 
-改源文件时记得同时更新 `scripts/build.ps1` 的 `$Sources`（唯一的构建入口；启动文件 `hal/startup_stm32f429xx.s`、链接脚本 `hal/stm32f429.ld` 三份镜像共用，地址由 `--defsym` 传）。
+改源文件时记得同时更新 `scripts/boot.py` 的 `SOURCES`（唯一的构建入口；启动文件 `hal/startup_stm32f429xx.s`、链接脚本 `hal/stm32f429.ld` 三份镜像共用，地址由 `--defsym` 传）。
 
 两侧共用的 EEPROM 布局（元数据 / floor / boot 槽记录 / panic）与分区地址改完必须跑一次一致性检查：
 
 ```powershell
-python boot\scripts\check_parity.py    # 退出码 0=一致；1=差异，会打印是哪一项
+python boot\scripts\boot.py parity    # 退出码 0=一致；1=差异，会打印是哪一项
 ```
 
 它现在守的东西：区域不重叠、逐段不越 256 B、`CRC_SPAN <= REC_SIZE`、boot 槽记录 8 B 页对齐、
 五段分区首尾相接（跳板 → bootA → bootB → A 槽 → B 槽，B 不越 1 MB）、
-**`build.ps1` 传给链接脚本的 ORIGIN/LENGTH 与 `fml_image.h` 对齐**，
-以及 `mkupdate.py` 的 `HDR_SIZE`/`SIG_OFF` 与 C 侧 `fml_image_hdr_t` 对齐。
+**`boot.py build` 传给链接脚本的 ORIGIN/LENGTH 与 `fml_image.h` 对齐**，
+以及 `boot.py pack` 的 `HDR_SIZE`/`SIG_OFF` 与 C 侧 `fml_image_hdr_t` 对齐。
 
 当前 boot 体积（v1.13，`-Os`，两份副本同尺寸）：`text 30408 B / data 16 B / bss 7096 B`，
 `boot-a.bin 30424 B` = 副本 A 容量（49024 B）的 **62.1%**，`boot-b.bin` = 副本 B（65408 B）的 46.5%。
@@ -915,12 +915,12 @@ python boot\scripts\check_parity.py    # 退出码 0=一致；1=差异，会打�
 > 保留作为"为什么必须换结构"的一手证据。v1.12 的对应验证见
 > `docs/design/boot-recovery.md` §10（T1–T7，尚未上板）。
 
-旧结构下 `flash.ps1 -Mode boot` 才是对的（那时的 `boot.bin` 就链接在 `0x08000000`），
+旧结构下 `boot.py flash boot` 才是对的（那时的 `boot.bin` 就链接在 `0x08000000`），
 脚步记录如下：
 
 | 步骤 | 命令 | 实测输出 |
 | --- | --- | --- |
-| 1. 运行区留 v1.10（含 `bootpend`） | `flash.ps1 -Mode boot` | banner `bootloader v1.10` |
+| 1. 运行区留 v1.10（含 `bootpend`） | `boot.py flash boot` | banner `bootloader v1.10` |
 | 2. 把 v1.11 整包直接写进暂存区 S4 | `openocd ... flash write_image erase boot_update.bin 0x08010000 bin` | `wrote 65536 bytes`，`verified 27280 bytes` |
 | 3. 进恢复 shell 置 pending | `R` → `bootpend` | `bootpend: stage v11 ok, pending set, rebooting` |
 | 4. 启动闸门搬 S0-S3 | —— | `[boot] boot-ota: pending v11` → `copying 27148 bytes from stage to run area ...` |
@@ -937,7 +937,7 @@ python boot\scripts\check_parity.py    # 退出码 0=一致；1=差异，会打�
 1. `bsl_flash_wrp_run_area / _stage_area` 原来写成 `OPTCR & 掩码` 再和 `0x3/0xF/0xC` 比，
    实际比的是 bit4..7（恒 0），于是**永远报"已保护"**，boot 自更新第一步就 `stage S4 is
    write-protected` 失败（rc=`0xFFFFFFFE`）。现在统一 `(FLASH_OPTCR >> 16) & 0x1F` 再判。
-2. 运行区/暂存区尺寸从 `0x8000` 改 `0x10000` 后，`check_parity.py` 增加扇区表自洽校验
+2. 运行区/暂存区尺寸从 `0x8000` 改 `0x10000` 后，`boot.py parity` 增加扇区表自洽校验
    （逐区域核对"扇区跨度之和 == 声明 size"且"起始扇区累加 == 声明 base"），防止再次
    出现"宏改了、扇区没改"。
 
@@ -961,12 +961,12 @@ python boot\scripts\check_parity.py    # 退出码 0=一致；1=差异，会打�
 - **USB 通道（v1.8）的验证边界**：台架验过 HSE→48 MHz、OTG 核初始化、`usb` 状态、`usbup` 的
   `wait-host` 超时与失败收摊、以及 USB 会话结束后启动链/runtime 不受影响；
   **PC 侧枚举成 COM 口、以及整包 YMODEM 传输未验**——需要把 J83 插到 PC 上跑一次
-  `usbup a` + `ota-send.ps1 -Port COMx -NoTrigger`。
+  `usbup a` + `boot.py ota COMx --no-trigger`。
 - **签名密钥目前是明文开发密钥**（`fml/fml_sign_key.h`），量产前必须替换；
   且对称方案只防伪造、不防提取，真要防提取得上 RDP + 安全启动。
 - **boot 自更新的掉电窗口**（§8.6）在现结构下无法消除，只能靠"升级时不断电"；
   换结构可消除，方案见 `docs/design/boot-recovery.md`（跳板 + boot 双副本，未实施）。
-- RDP 未启用：产线收尾脚本 `boot\scripts\provision.ps1`（`-Wrp run|enable|none` / `-Unlock` / `-Simulate` / `-Yes`）已就绪并在实机跑通模拟流程，但 level 1 会让 SWD 永久不可读，默认不置。PVD（8.1）、panic 记录（8.2）、恢复模式命令行（8.3）、
+- RDP 未启用：产线收尾脚本 `boot\scripts\boot.py provision`（`-Wrp run|enable|none` / `-Unlock` / `-Simulate` / `-Yes`）已就绪并在实机跑通模拟流程，但 level 1 会让 SWD 永久不可读，默认不置。PVD（8.1）、panic 记录（8.2）、恢复模式命令行（8.3）、
   floor（8.4）、签名（8.5）、boot 自更新（8.6）、SD 卡通道（6.2）分别已在 v1.4 / v1.5 / v1.6 落地。
 - **SD 卡通道的限制**（v1.6 裸块 / v1.7 文件）：
   - **只认根目录的 8.3 名**（v1.7）：`RUNTIME.BIN` / `BOOT.BIN` 放在根目录即可；长文件名、子目录、exFAT 都不认，
@@ -997,7 +997,7 @@ python boot\scripts\check_parity.py    # 退出码 0=一致；1=差异，会打�
 | --- | --- | --- | --- |
 | D-1 | `fml_ota.c` 是全仓唯一没调 `bsl_flash_unlock()` 的擦写路径 | `FLASH_CR` 写不进 LOCK 状态，擦除/编程被硬件丢弃，`flash_wait_done()` 也不报错；串口/USB 升级"擦除完成"后槽内容一字未变 | `fml_ota_receive()` 拆成解锁包装 + `ota_receive_body()`，出口统一上锁 |
 | D-2 | `link_flush()` 的 UART 分支写成自调用（应为 `bsl_uart_rx_flush()`） | 进升级即可能死循环，收不到第一包 | 改调 `bsl_uart_rx_flush()`（现为 `fml_ymd_flush()`，见 §12.1） |
-| D-3 | 头部 ACK 后多发一个 `'C'`；`recv_block()` 超时早退留残字节 | 上位机把 `'C'` 当"重发本块"，块号错位，块 2 起永久 NAK，最后 `short image: got 1024 of 24996` | 头部只回 ACK；每条失败路径先 flush（现为 `fml_ymd_recv_block()`）；`ota-send.ps1` 块 0 后无 `'C'` 时按 ACK 直接发数据 |
+| D-3 | 头部 ACK 后多发一个 `'C'`；`recv_block()` 超时早退留残字节 | 上位机把 `'C'` 当"重发本块"，块号错位，块 2 起永久 NAK，最后 `short image: got 1024 of 24996` | 头部只回 ACK；每条失败路径先 flush（现为 `fml_ymd_recv_block()`）；`boot.py ota` 块 0 后无 `'C'` 时按 ACK 直接发数据 |
 
 修完的实测（COM6，`update-b.bin` 24996 B）：`[ota] done: v1 payload=24868 crc=0x74793775 sig=ok`
 → `upgrade ok, rebooting` → `meta: slot=B` → 从 B 槽正常起 runtime。
@@ -1059,7 +1059,7 @@ python boot\scripts\check_parity.py    # 退出码 0=一致；1=差异，会打�
 
 1. **板上镜像 ≠ 构建产物**：`help` 里没有 `faulttest`，但 `build\boot.bin` 有该串。
    OpenOCD `dump_image 0x08000000 0x10000` 回读板上 flash 同样没有——板上跑的是更早的
-   v1.11 构建（版本号对、内容不对）。重跑 `scripts\flash.ps1 -Mode boot` 后正常。
+   v1.11 构建（版本号对、内容不对）。重跑 `scripts\boot.py flash boot` 后正常。
    教训：版本号相同不代表内容相同，验证前先回读确认。
 2. **`runtime/apl/main/app_fault.c` 的 `s_fault_code` 是死代码**：全 runtime 只有它自己
    set/clear/get，没有消费者调用 `app_fault_pending()`。原先记为"已验证"的
@@ -1119,14 +1119,14 @@ push 一压就变成栈噪声，板子反复以 `runtime fault: code=0x200080a0`
 
 | 项 | 结论 |
 | --- | --- |
-| 构建 | `scripts\build.ps1 -Uart 3` → `boot.bin 27916 B`，日志与升级口同在 USART3 |
+| 构建 | `BSL_LOG_UART=3` + `scripts\boot.py build` → `boot.bin 27916 B`，日志与升级口同在 USART3 |
 | 日志口 | COM5 上直接出 `===== stm32f429 bootloader v1.11 =====`，与 USART1 版本行为一致 |
 | 400 ms 窗口触发 | 窗口内发 `Y` → `upgrade mode, target slot B`（目标槽由当前槽反推） |
 | 恢复模式触发 | `R` → shell → `upgrade` → `upgrade: entering ymodem` → `[ota] waiting for package header ...` |
 | 端到端刷 A 槽 | `[ota] done: v9 payload=24804 crc=0xE2861B66 sig=ok` → `upgrade ok, rebooting` → 从 A 起 runtime |
 | 端到端刷 B 槽 | `[ota] done: v5 payload=24960 crc=0x6E301474 sig=ok` → `upgrade ok, rebooting` |
 
-**上位机脚本的两个修正（`scripts/ota-send.ps1`）**
+**上位机脚本的两个修正（`scripts/boot.py ota`）**
 
 1. `-ResetVia openocd`：FTDI 的 DTR 只到 FT232 自己的脚，复位不了 MCU（CH340 板子能靠 DTR），
    原来"先点脚本再按复位"在 USART3 上撞不进 400 ms 窗口。现在可以在**串口已打开**的前提下用
