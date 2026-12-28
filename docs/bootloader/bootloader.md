@@ -771,8 +771,9 @@ A/B 槽逐槽验签与 CRC、选槽、跳转、runtime 侧 `VTOR` 重设、FreeR
 ### 8.9 FAT32 只读解析（v1.7）与它的 host 单测
 
 `fml_fat32.c` 与硬件无关：只吃一个"读 512 B 块"的回调，所以在 PC 上用真镜像就能把
-挂载、目录查找、簇链、越界全部跑一遍，不必上板。测试放在 `boot/tests/fat32_host/`
-（`make_fat32.py` 造盘 + `test_fat32.c`），详细用例见该目录 README。
+挂载、目录查找、簇链、越界全部跑一遍，不必上板。host 单测工程（`make_fat32.py` 造盘 +
+`test_fat32.c`）原放在 `boot/tests/fat32_host/`，**2026-12-28 已随 `boot/tests` 整体删除**；
+下面这份覆盖清单保留下来，作为以后重建该测试的回归口径。
 
 单测覆盖：MBR 分区盘、超级软盘（BPB 在 LBA 0）、LFN 项/已删除项/卷标/子目录项跳过、
 尾簇不满、非对齐与乱序读、越界必须报错、断链必须报 `cluster chain corrupt`、全零盘必须拒绝。

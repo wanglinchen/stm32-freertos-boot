@@ -279,7 +279,7 @@
 | 错误隔离 | 文件长度小于包头声明的总长 → `bad package header`；簇链断 → `cluster chain corrupt`；越界读一律报错，绝不返回"截断但成功"的数据 |
 | 诊断 | `sd` 命令新增一行 `source : file RUNTIME.BIN 24572 B` 或 `source : raw block LBA 2048`，现场一眼看出用的是哪条路 |
 | 体积 | `fml_fat32.c` 约 2.1 KB `text` + 1.1 KB `.bss`（两块 512 B 缓冲）；boot 从 23884 B 涨到 **26076 B（79.6%）**，余 **6.5 KB** |
-| 验证 | host 侧真镜像单测（`boot/tests/fat32_host/`，MBR 盘 / 超级软盘 / LFN / 断链 / 非 FAT / 对齐与越界全过，读回字节与 python 期望 sha256 一致）；新 `boot.bin` 已烧板跑通完整启动链；**插卡实测未做** |
+| 验证 | host 侧真镜像单测（MBR 盘 / 超级软盘 / LFN / 断链 / 非 FAT / 对齐与越界全过，读回字节与 python 期望 sha256 一致）；用例清单见 `bootloader.md` §8.9（测试工程 `boot/tests/fat32_host/` 已于 2026-12-28 删除）；新 `boot.bin` 已烧板跑通完整启动链；**插卡实测未做** |
 | 过程中查出的两个真缺陷 | ①`chain_at` 顺序读缓存的步数写成 `i = idx`，每簇返回上一簇（长度对、内容全错）；②`name_eq` 只折叠卡上那侧的大小写，调用方传小写就找不到文件。两者都只有跑测试才会现形，详见 `bootloader.md` §8.9 |
 
 ### 11.9 v1.5 增补：USB 升级通道（CDC-ACM，2026-12-19）
