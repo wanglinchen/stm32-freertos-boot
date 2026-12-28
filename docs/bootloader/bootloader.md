@@ -132,7 +132,7 @@ payload 区间内，拿错副本的包当场被拒。
   `build_id` 全在签名里，改任何一个字段都会验签失败——否则攻击者可以改版本号绕过防降级，
   或改 CRC 让坏包通过。
 - 密钥唯一来源：`fml/fml_sign_key.h` 的 `k_fml_sign_key[32]`（**开发用示例值，量产必须更换**）。
-  上位机 `tools/mkupdate.py` 用正则**直接解析该头文件的字节**再签名，不另存一份密钥，
+  上位机 `scripts/mkupdate.py` 用正则**直接解析该头文件的字节**再签名，不另存一份密钥，
   从根上避免"打包端和 boot 端密钥不一致"这种只能靠现象反推的故障。
 - 选 HMAC 而不是 ECDSA/RSA 的理由：F429 上用纯 C 跑 ECDSA P-256 验签要几十毫秒 + 十几 KB
   代码，而本产品的威胁模型是"串口/USB 能被别人摸到"，不是"攻击者能读走固件里的密钥"。
@@ -156,7 +156,7 @@ AT24C02 @ I2C1（SCL=PB6 / SDA=PB7，地址 0x50，256 B，页 8 B）。
 - 写完立刻回读比对，内容不对就报错（地址错位/器件异常只有回读才看得见）；
 - 两份都无效时 boot 退化为"只用 A 槽、不做回滚"——EEPROM 没焊也必须能启动。
 
-AT24C02 的 256 B 在 v1.5 已排满，四块区域互不重叠，由 `tools/check_parity.py` 与
+AT24C02 的 256 B 在 v1.5 已排满，四块区域互不重叠，由 `scripts/check_parity.py` 与
 runtime 侧的 `BSL_EEPROM_*` 定义逐段守门：
 
 | 区域 | 起始 | 长度 | 用途 |
@@ -460,7 +460,7 @@ boot> usbup a          # 也支持 b / boot；boot 目标写非活动副本后�
 
 runtime 崩溃时把现场写进 EEPROM，boot 下次上电打印出来，解决"复位后只剩 `reset cause: iwdg`"。
 
-- 位置：EEPROM **0xE0** 起 32 B（与元数据 0x00/0x80 不重叠，`tools/check_parity.py` 守门）。
+- 位置：EEPROM **0xE0** 起 32 B（与元数据 0x00/0x80 不重叠，`scripts/check_parity.py` 守门）。
 - 字段：`magic | kind | slot | count | pc | lr | cfsr | hfsr | rsvd | crc16`；CRC16-CCITT 覆盖前 28 B。
 - `kind` 0–8：HardFault / MemManage / BusFault / UsageFault / Assert / Panic / IRQ / Stack / Heap。
 - 写入方：runtime `apl/main/app_panic.c` 实现 `osl_panic_hook()`，写完记录 → 排空串口 → `HAL_NVIC_SystemReset()`。
@@ -632,7 +632,7 @@ v1.10 及以前的 floor 只在**启动选槽**时生效：降级包能一路传
 - boot 侧：`fml_sign_verify(base, payload_size)`，返回 0 通过 / -1 未签名 / -2 算法不支持 / -3 验签失败；
   内部按 512 B 分块从 Flash 流式读，不占大缓冲（boot 只有 4 KB 栈 + 无堆）。
 - 校验链：`fml_image_check` 在 CRC32 之后验签，`FML_SIGN_REQUIRE=1` 时未签名镜像返回 `-8`。
-- 打包侧：`tools/mkupdate.py` 从 `fml_sign_key.h` 抠密钥、算 `HMAC(key, 头(sig 清零)+payload)`，
+- 打包侧：`scripts/mkupdate.py` 从 `fml_sign_key.h` 抠密钥、算 `HMAC(key, 头(sig 清零)+payload)`，
   并把 `sig_alg=1 / sig_len=32` 写进头；`pack.ps1` 打完后**强制 `--dump` 自检**，
   签名不对在 PC 上就失败，不会等到板子上才发现。
 - 正确性验证方式：本机没有宿主机 C 编译器，SHA-256/HMAC 用 `verify_sha.py`
@@ -894,7 +894,7 @@ S0 必须有向量表（`main.c` 的 `g_isr_vector`，`.isr_vector` 段固定在
 两侧共用的 EEPROM 布局（元数据 / floor / boot 槽记录 / panic）与分区地址改完必须跑一次一致性检查：
 
 ```powershell
-python boot\tools\check_parity.py    # 退出码 0=一致；1=差异，会打印是哪一项
+python boot\scripts\check_parity.py    # 退出码 0=一致；1=差异，会打印是哪一项
 ```
 
 它现在守的东西：区域不重叠、逐段不越 256 B、`CRC_SPAN <= REC_SIZE`、boot 槽记录 8 B 页对齐、

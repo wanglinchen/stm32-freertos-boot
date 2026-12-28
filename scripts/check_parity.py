@@ -12,7 +12,7 @@
     2. OTA 元数据：magic / 两个副本地址 / 记录长度
 
 用法：
-    python boot/tools/check_parity.py [仓库根]
+    python boot/scripts/check_parity.py [仓库根]
 退出码 0 = 一致；1 = 有差异（会打印具体项）。
 """
 
@@ -284,7 +284,7 @@ def main(argv):
     if hdr_size != 128:
         print(f"[FAIL] 镜像头长度 {hdr_size} != 128（mkupdate.py / fml_image_hdr_t 会错位）")
         bad += 1
-    tool = (boot / "boot/tools/mkupdate.py")
+    tool = (boot / "boot/scripts/mkupdate.py")
     if tool.is_file():
         ttext = tool.read_text(encoding="utf-8", errors="replace")
         m = re.search(r"^HDR_SIZE\s*=\s*(\S+)", ttext, re.M)

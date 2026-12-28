@@ -294,8 +294,8 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
 | `boot/scripts/pack.ps1` | `-Target boot -Slot a\|b` 出 `boot_update_a.bin` / `boot_update_b.bin` | 已做 |
 | `boot/scripts/flash.ps1` | `-Mode migrate\|jumper\|boota\|bootb`；`-Mode boot` 直接抛错（旧命令会错位 128 B）；`migrate` 顺序 B→跳板→A，要求两份包齐全 | 已做 |
 | `boot/scripts/protect.ps1` | `-Action jumper`：只保护 S0；顺手修掉旧的 OPTCR 计算缺陷（AND 会把 RDP 一起清零） | 已做 |
-| `boot/tools/mkupdate.py` | boot 包向量判定改"任一副本 payload 区间" | 已做 |
-| `boot/tools/check_parity.py` | 分区断言改五段首尾相接；EEPROM 断言改 boot 槽记录；新增 ld ORIGIN/LENGTH 与头文件的一致性断言 | 已做 |
+| `boot/scripts/mkupdate.py` | boot 包向量判定改"任一副本 payload 区间" | 已做 |
+| `boot/scripts/check_parity.py` | 分区断言改五段首尾相接；EEPROM 断言改 boot 槽记录；新增 ld ORIGIN/LENGTH 与头文件的一致性断言 | 已做 |
 | `boot/docs/reqs/bootloader-features.xlsx` | 新增/改写相关条目 | 已做 |
 | `docs/arch/01-partition-and-image.md` | 按新分区表更新 | 已同步 |
 
@@ -305,7 +305,7 @@ S0 的 WRP 在第 6 步之后单独使能（`protect.ps1 -Action jumper`，先�
 
 静态（已通过，每次构建自动跑）：
 
-- `python boot\tools\check_parity.py`：五段首尾相接、扇区与地址自洽、EEPROM 记录不重叠不越界、
+- `python boot\scripts\check_parity.py`：五段首尾相接、扇区与地址自洽、EEPROM 记录不重叠不越界、
   boot 槽记录 8 B 页对齐、**`build.ps1` 传给 `stm32f429.ld` 的 ORIGIN/LENGTH 与 `fml_image.h` 一致**。
 - 链接期：`boot-a.bin ≤ 48 KB−128`、`boot-b.bin ≤ 64 KB−128`（超限由 `build.ps1` 判死）。
 - 产物核对：`boot-a.bin` / `boot-b.bin` 各 29812 B（Reset `0x08009385` / `0x08015385`）；

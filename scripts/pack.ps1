@@ -30,7 +30,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $BootRoot = Split-Path -Parent $PSScriptRoot
-$Tool     = Join-Path $BootRoot 'tools\mkupdate.py'
+$Tool     = Join-Path $BootRoot 'scripts\mkupdate.py'
 $Python   = (Get-Command python -ErrorAction SilentlyContinue).Source
 if (-not $Python) { $Python = 'D:\ExPrograms\DevelopTool\Python314\python.exe' }
 if (-not (Test-Path $Python)) { throw '找不到 python，请确认已安装或修改本脚本里的 $Python' }

@@ -45,7 +45,7 @@
 - A 槽 384 KB 正好到 `0x0807FFFF`，与 B 槽起点无缝相接，没有空洞。
 - **app 升级不需要 staging 区**：接收时直接写非生效槽，写坏也不影响正在运行的镜像。
 - **boot 自更新必须有暂存区**：不能边擦边跑，所以 boot 区拆成 64 KB 运行 + 64 KB 暂存；
-  四个区域首尾相接，由 `tools/check_parity.py` 断言。
+  四个区域首尾相接，由 `scripts/check_parity.py` 断言。
 
 ## 4. A/B 双槽与回滚
 
@@ -169,8 +169,8 @@
 | R-AB-1～7 | `boot/apl/boot_main.c`（选槽/回滚/跳转移交）、`boot/fml/fml_image.c`（校验）、`boot/bsl/bsl_flash.c`（按槽地址擦写） |
 | R-OTA-1～12 | 新增 `boot/bsl/bsl_ymodem.c/.h`、`boot/fml/fml_ota.c/.h`、`boot/apl/boot_main.c`（触发窗口） |
 | R-META-1～5 | 新增 `boot/bsl/bsl_eeprom.c/.h`（AT24C02 页写 + CRC16）、`runtime/bsl/bsl_eeprom.c`（清 btry） |
-| 双槽链接 | `runtime/project/stm32f429_runtime.ld`（`DEFINED(__slot_origin)` 兜底 + `--defsym`）、`runtime/Makefile`（`SLOT=a|b`）、`boot/scripts/pack.ps1`、`boot/tools/mkupdate.py` |
-| 主机侧发送工具 | 新增 `boot/tools/yota_send.py`（`--port` / `--bin` / `--reset` 补 `Y`） |
+| 双槽链接 | `runtime/project/stm32f429_runtime.ld`（`DEFINED(__slot_origin)` 兜底 + `--defsym`）、`runtime/Makefile`（`SLOT=a|b`）、`boot/scripts/pack.ps1`、`boot/scripts/mkupdate.py` |
+| 主机侧发送工具 | `boot/scripts/ota-send.ps1`（`-Port` / `-Bin` / `-Target app\|boot`，YMODEM 收尾补 `Y`） |
 
 ## 13. 参考实现已验证的坑（照抄即可避开）
 
@@ -219,7 +219,7 @@
 ### 11.4 验证状态
 
 - 编译（v1.6 → v1.7）：v1.6 时 boot `text 23880 B` / `boot.bin 23884 B`（72.9%）；加 FAT32 后现为 `text 26064 B` / `boot.bin 26076 B`（79.6%），`-Uart 3` 变体 26084 B；runtime A/B 槽各 `24444 B`，`__rom_start` 分别为 `0x08020080` / `0x08080080`。
-- 布局一致性：`python boot\tools\check_parity.py` 通过（panic 记录与元数据布局一致、区域不重叠）；把任一侧 magic 改坏能被判出。
+- 布局一致性：`python boot\scripts\check_parity.py` 通过（panic 记录与元数据布局一致、区域不重叠）；把任一侧 magic 改坏能被判出。
 - 静态核对：`fml_meta_crc16("123456789")` 与 XMODEM 标准值 `0x31C3` 一致（上位机脚本同算法同结果）。
 - **已上板（2026-12-19，见 bootloader.md §8.8）**：整片擦除 + boot/update/update-b 三区烧写均 Verified OK；
   EEPROM 元数据双副本读写、两槽 CRC32 + 验签、`meta: slot=A btry=0 seq=3`、跳转后 runtime 启动并清 btry，全部实测通过。

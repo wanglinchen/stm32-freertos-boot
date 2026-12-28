@@ -26,11 +26,11 @@
 | 复位源识别 + boot 区保护自检 | `bsl/bsl_reset.c`、`bsl/bsl_flash.c` | `reset cause:` / `warn:` 两行日志 |
 | boot 区写保护管理（三档） | `scripts/protect.ps1` | `enable` 保护 S0-S4 / `jumper` 只锁跳板 S0（量产推荐）/ `disable`；带 RDP 前置检查 |
 | 镜像版本可见（两槽 + 尝试次数 + 签名状态） | `apl/boot_main.c` | `slot A: v.. build=.. size=.. crc=.. sig=ok` |
-| 打包/烧录脚本 | `tools/mkupdate.py`、`scripts/*.ps1` | pack `-Slot a\|b` / `-Target app\|boot`，都校验复位向量所属区域 |
+| 打包/烧录脚本 | `scripts/mkupdate.py`、`scripts/*.ps1` | pack `-Slot a\|b` / `-Target app\|boot`，都校验复位向量所属区域 |
 | **PVD 欠压闸门（2.7 V）** | `bsl/bsl_pvd.c`、`bsl/bsl_flash.c` | 擦除前 + 写每 256 B 复查；不足返回 -3，OTA 报 `abort: VDD below PVD threshold` |
 | **panic 现场落 EEPROM** | `fml/fml_panic.c`、`runtime/bsl/bsl_panic.c` | 0xE0 起 32 B；boot 启动打印 `last panic:`；runtime 写记录后软复位 |
 | **恢复模式串口命令行（12 条命令）** | `apl/boot_cli.c` | 新增 `floor`/`sig`/`bootup`/`bootinfo`/`bootclear` |
-| **布局一致性检查** | `tools/check_parity.py` | 比对两侧宏、区域重叠、分区首尾相接、镜像头与打包脚本对齐 |
+| **布局一致性检查** | `scripts/check_parity.py` | 比对两侧宏、区域重叠、分区首尾相接、镜像头与打包脚本对齐 |
 | **防降级下限（floor）** | `fml/fml_floor.c`、`apl/boot_cli.c` | EEPROM 0xC0；只人工提升，拒绝超过两槽最高有效版本 |
 | **镜像签名（HMAC-SHA256）** | `fml/fml_sha256.c`、`fml/fml_sign.c`、`fml/fml_sign_key.h` | hdr v2；签名覆盖头+payload；未签名镜像默认拒绝 |
 | **boot 自身 OTA** | `fml/fml_bootota.c`、`fml/fml_bootslot.c` | 写非活动副本 + `fml_bootslot_switch()`，**无搬运步骤**；槽记录 @0x10/0x90。掉电窗口已消除（v1.12） |
