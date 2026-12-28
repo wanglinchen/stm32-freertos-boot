@@ -244,7 +244,7 @@ u16 rsvd
 
 旧 boot 不认识新布局，因此这不是 OTA，是一次 SWD 重刷。顺序刻意设计成"每一步之后板子都能启动"：
 
-**一条命令**：`.\scripts\flash.py migrate`（顺序 **副本 B → 跳板 → 副本 A**，每步 `verify`，
+**一条命令**：`python .\scripts\flash.py migrate`（顺序 **副本 B → 跳板 → 副本 A**，每步 `verify`，
 不碰 app 槽、不 mass_erase）。这个顺序让迁移本身也掉电安全：
 
 - 写副本 B（S4）：旧布局里 S4 是空闲暂存区，写它不影响正在跑的旧 boot，掉电只是白写。
